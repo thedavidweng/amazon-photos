@@ -14,7 +14,7 @@ Five canonical roles; label strings equal role names (`needs-triage`, `needs-inf
 
 ### Domain docs
 
-Single-context: root `GLOSSARY.md` / `CONTEXT.md` + `docs/adr/`. See `docs/agents/domain.md`.
+Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`. Standards baseline: `thedavidweng/home` (`docs/standards.md`).
 
 ## Code principles
 
@@ -25,7 +25,7 @@ Single-context: root `GLOSSARY.md` / `CONTEXT.md` + `docs/adr/`. See `docs/agent
 
 ## Verification
 
-`mise run check` (fmt-check + mod-tidy-check + vet + build + test + test-race + lint + conventions) must pass before every push. CI runs the same gates.
+`mise run gate` (`check` + `lint-workflows`) must pass before every push (`hk.pkl` enforces this on `pre-push`). CI runs `mise run check` and `workflow-lint`.
 
 ## Testing
 

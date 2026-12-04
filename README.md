@@ -105,7 +105,7 @@ Organized following the [Diátaxis](https://diataxis.fr/) framework:
 
 - [ADR 0001: SDK Architecture](docs/adr/0001-sdk-architecture.md)
 - [ADR 0002: CLI and JSON Contract](docs/adr/0002-cli-and-json-contract.md)
-- [Domain Context](CONTEXT.md) & [Glossary](GLOSSARY.md)
+- [Glossary](GLOSSARY.md)
 - [Contributing](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 
