@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +24,10 @@ import (
 
 type contextKey string
 
-const appContextKey contextKey = "appContext"
+const (
+	appContextKey     contextKey = "appContext"
+	rawArgsContextKey contextKey = "rawArgs"
+)
 
 type RootOptions struct {
 	Transport  http.RoundTripper
@@ -86,6 +90,25 @@ func appContextFromFlags(cmd *cobra.Command, opts RootOptions) *AppContext {
 	return app
 }
 
+func jsonFlagInArgs(args []string) bool {
+	enabled := false
+	for _, arg := range args {
+		if arg == "--" {
+			return enabled
+		}
+		if arg == "--json" {
+			enabled = true
+			continue
+		}
+		if value, ok := strings.CutPrefix(arg, "--json="); ok {
+			if parsed, err := strconv.ParseBool(value); err == nil {
+				enabled = parsed
+			}
+		}
+	}
+	return enabled
+}
+
 func NewRootCommand(opts RootOptions) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "aphotos",
@@ -114,6 +137,11 @@ func NewRootCommand(opts RootOptions) *cobra.Command {
 
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		app := appContextFromFlags(cmd, opts)
+		if !app.JSON {
+			if args, ok := cmd.Context().Value(rawArgsContextKey).([]string); ok {
+				app.JSON = jsonFlagInArgs(args)
+			}
+		}
 		applyEnvOverrides(app)
 		r := newRenderer(app, cmd)
 		return r.FailError(metaInput(app, cmd.Name()), model.NewCommandError(model.ErrValidationFailed, err.Error()))
@@ -249,7 +277,7 @@ func mapCredentialInitError(err error) error {
 }
 
 func Execute() error {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), rawArgsContextKey, os.Args[1:]))
 	defer cancel()
 
 	sigCh := make(chan os.Signal, 1)

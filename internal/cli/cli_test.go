@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,6 +43,7 @@ func execCLI(t *testing.T, rt http.RoundTripper, args ...string) (stdout, stderr
 	cmd.SetOut(&outBuf)
 	cmd.SetErr(&errBuf)
 	cmd.SetArgs(args)
+	cmd.SetContext(context.WithValue(context.Background(), rawArgsContextKey, args))
 
 	err = cmd.Execute()
 	exitCode = 0
@@ -112,6 +114,17 @@ func TestFlagParseErrorReturnsValidationEnvelope(t *testing.T) {
 	}
 	if env.OK || env.Error == nil || env.Error.Code != model.ErrValidationFailed {
 		t.Errorf("unexpected parse error envelope: %+v", env)
+	}
+
+	stdout, _, code, err = execCLI(t, nil, "--config", cfgPath, "download", "-AbCdEf0123456789xyzQ", "--json")
+	if err == nil || code != 1 {
+		t.Fatalf("expected exit 1 parse failure, got code=%d err=%v", code, err)
+	}
+	if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil {
+		t.Fatalf("invalid JSON %q: %v", stdout, uErr)
+	}
+	if env.OK || env.Error == nil || env.Error.Code != model.ErrValidationFailed {
+		t.Errorf("unexpected trailing-json parse error envelope: %+v", env)
 	}
 }
 
