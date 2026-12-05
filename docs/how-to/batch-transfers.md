@@ -52,6 +52,12 @@ aphotos download NODE_ID_1 NODE_ID_2 NODE_ID_3 \
   --json
 ```
 
+About 1 in 64 Amazon node IDs begins with `-`. Put flags before `--` and those IDs after it:
+
+```sh
+aphotos download --out ./restored-photos --json -- -AbCdEf0123456789xyzQ NODE_ID_2
+```
+
 For each node ID, `aphotos`:
 
 1. Queries remote node metadata (`GET /nodes/{id}`) to retrieve the canonical filename, `contentProperties.size`, and `contentProperties.md5`.

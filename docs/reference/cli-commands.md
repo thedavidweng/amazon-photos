@@ -20,6 +20,16 @@ Every command accepts the following persistent flags:
 | `--timeout` | `2m0s` | — | Command execution timeout (must be positive) |
 | `--profile` | `"default"` | `APHOTOS_PROFILE` | Credential profile name |
 
+## Positional Node IDs
+
+Amazon node IDs are base64url strings, so about 1 in 64 begins with `-`. For every command that accepts node IDs positionally (`download`, `albums create/add/remove`, `trash add/restore`, `favorite`, and `hide`), put all flags before the POSIX `--` separator and the IDs after it:
+
+```sh
+aphotos download --json --out ./downloads -- -AbCdEf0123456789xyzQ
+```
+
+Without `--`, an ID beginning with `-` is parsed as a flag and returns `VALIDATION_FAILED` (exit code `1`).
+
 ---
 
 ## Timestamp Semantics: `contentDate` vs `createdDate`
@@ -285,6 +295,7 @@ Download remote media node(s) via `/nodes/{id}/contentRedirection` with remote n
 ```sh
 aphotos download NODE_ID_1 NODE_ID_2 --out ./downloads
 aphotos download NODE_ID_1 --out ./downloads --on-conflict rename
+aphotos download --out ./downloads -- -LEADING_DASH_NODE_ID
 ```
 
 ---
