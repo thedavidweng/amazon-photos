@@ -3,7 +3,7 @@ go = "1.27.4"
 gofumpt = "0.12.0"
 golangci-lint = "2.15.0"
 hk = "2.14.0"
-"aqua:jdx/jactionlint" = "2.6.0"
+"aqua:jdx/jactionlint" = "2.7.0"
 zizmor = "1.33.1"
 
 [hooks]
