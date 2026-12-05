@@ -100,6 +100,21 @@ func TestVersionAndHelpWorkOfflineWithoutCredentials(t *testing.T) {
 	})
 }
 
+func TestFlagParseErrorReturnsValidationEnvelope(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "nonexistent", "config.yaml")
+	stdout, _, code, err := execCLI(t, nil, "--config", cfgPath, "download", "--json", "-AbCdEf0123456789xyzQ")
+	if err == nil || code != 1 {
+		t.Fatalf("expected exit 1 parse failure, got code=%d err=%v", code, err)
+	}
+	var env model.Envelope
+	if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil {
+		t.Fatalf("invalid JSON %q: %v", stdout, uErr)
+	}
+	if env.OK || env.Error == nil || env.Error.Code != model.ErrValidationFailed {
+		t.Errorf("unexpected parse error envelope: %+v", env)
+	}
+}
+
 func TestAuthImportStatusLogoutE2E(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgPath := filepath.Join(tmpDir, "aphotos", "config.yaml")
