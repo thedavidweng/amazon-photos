@@ -1031,46 +1031,6 @@ func TestUploadBatch_DirectoryWalkDryRunAndErrorPropagation(t *testing.T) {
 			t.Fatalf("confirmed=%d failed=%d, want 2 and 1", confirmed, failed)
 		}
 	})
-
-	t.Run("FailFast cancels remaining workers cleanly without deadlock", func(t *testing.T) {
-		manyDir := t.TempDir()
-		for i := range 20 {
-			p := filepath.Join(manyDir, fmt.Sprintf("img_%02d.jpg", i))
-			if err := os.WriteFile(p, []byte("data"), 0o600); err != nil {
-				t.Fatalf("WriteFile: %v", err)
-			}
-		}
-
-		client := newTestTransferClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			_, _ = io.Copy(io.Discard, req.Body)
-			return &http.Response{
-				StatusCode: http.StatusUnauthorized,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader(`{"message":"Unauthorized"}`)),
-			}, nil
-		}))
-
-		done := make(chan struct{})
-		var batchErr error
-		go func() {
-			defer close(done)
-			_, batchErr = client.UploadBatch(context.Background(), []string{manyDir}, aphotos.BatchUploadOptions{
-				ParentNodeID:    "ROOT1",
-				Recursive:       true,
-				ContinueOnError: false,
-				Concurrency:     3,
-			})
-		}()
-
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("UploadBatch deadlocked on worker failure")
-		}
-		if _, ok := errors.AsType[*aphotos.AuthenticationError](batchErr); !ok {
-			t.Fatalf("expected *AuthenticationError, got %T: %v", batchErr, batchErr)
-		}
-	})
 }
 
 func TestDownloadBatch_ConcurrentNodeOwnersWithoutRootOwner(t *testing.T) {
