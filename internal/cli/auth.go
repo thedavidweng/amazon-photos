@@ -8,7 +8,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/thedavidweng/amazon-photos/internal/config"
-	"github.com/thedavidweng/amazon-photos/internal/model"
 	"github.com/thedavidweng/amazon-photos/pkg/aphotos"
 )
 
@@ -38,6 +37,18 @@ type AuthLogoutData struct {
 	ConfigPath string `json:"config_path"`
 }
 
+func saveAuthProfile(cfgPath, profile, region string, cookies map[string]string) error {
+	cfg, err := config.LoadOrCreate(cfgPath)
+	if err != nil {
+		return err
+	}
+	cfg.SetProfile(profile, &config.Profile{
+		Region:  region,
+		Cookies: cookies,
+	})
+	return config.Save(cfgPath, cfg)
+}
+
 func newAuthCmd() *cobra.Command {
 	authCmd := &cobra.Command{
 		Use:   "auth",
@@ -47,14 +58,7 @@ func newAuthCmd() *cobra.Command {
 	importCmd := &cobra.Command{
 		Use:   "import <cookie-file>",
 		Short: "Import browser cookies from Netscape cookies.txt, JSON array/map, or raw Cookie header",
-		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) != 1 {
-				app := GetAppContext(cmd.Context())
-				r := newRenderer(app, cmd)
-				return r.FailError(metaInput(app, "auth import"), model.NewCommandError(model.ErrValidationFailed, "auth import requires exactly 1 <cookie-file> argument"))
-			}
-			return nil
-		},
+		Args:  requireExactArgs("auth import", 1, "auth import requires exactly 1 <cookie-file> argument"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			app := GetAppContext(cmd.Context())
 			r := newRenderer(app, cmd)
@@ -90,10 +94,6 @@ func newAuthCmd() *cobra.Command {
 			}
 
 			cfgPath := config.ResolveConfigPath(app.ConfigFile)
-			cfg, err := config.LoadOrCreate(cfgPath)
-			if err != nil {
-				return r.FailError(meta, err)
-			}
 
 			storedCookies := make(map[string]string, len(rc.RequiredCookies))
 			cookieNames := make([]string, 0, len(rc.RequiredCookies))
@@ -103,11 +103,7 @@ func newAuthCmd() *cobra.Command {
 			}
 			sort.Strings(cookieNames)
 
-			cfg.SetProfile(app.Profile, &config.Profile{
-				Region:  string(rc.Region),
-				Cookies: storedCookies,
-			})
-			if err := config.Save(cfgPath, cfg); err != nil {
+			if err := saveAuthProfile(cfgPath, app.Profile, string(rc.Region), storedCookies); err != nil {
 				return r.FailError(meta, err)
 			}
 
