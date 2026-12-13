@@ -1,13 +1,13 @@
 package aphotos
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"mime"
 	"net/http"
@@ -36,33 +36,6 @@ type UploadOptions struct {
 	ContentType     string
 	ConflictPolicy  ConflictPolicy
 	Progress        ProgressFunc
-}
-
-type uploadStreamReader struct {
-	r          io.Reader
-	hasher     hash.Hash
-	progress   ProgressFunc
-	sourcePath string
-	name       string
-	totalBytes int64
-	readBytes  int64
-}
-
-func (u *uploadStreamReader) Read(p []byte) (int, error) {
-	n, err := u.r.Read(p)
-	if n > 0 {
-		_, _ = u.hasher.Write(p[:n])
-		u.readBytes += int64(n)
-		if u.progress != nil {
-			u.progress(TransferProgress{
-				SourcePath:       u.sourcePath,
-				Name:             u.name,
-				BytesTransferred: u.readBytes,
-				TotalBytes:       u.totalBytes,
-			})
-		}
-	}
-	return n, err
 }
 
 func (c *Client) UploadFile(ctx context.Context, localPath string, opts UploadOptions) (*TransferResult, error) {
@@ -111,7 +84,7 @@ func (c *Client) UploadFile(ctx context.Context, localPath string, opts UploadOp
 
 func (c *Client) Upload(ctx context.Context, req UploadRequest) (*TransferResult, error) {
 	if err := ctx.Err(); err != nil {
-		return failedTransferResult(req.Name, req.LocalPath, 0, "", err), err
+		return failedTransferResult("", req.Name, req.LocalPath, 0, "", err), err
 	}
 
 	name := strings.TrimSpace(req.Name)
@@ -120,23 +93,23 @@ func (c *Client) Upload(ctx context.Context, req UploadRequest) (*TransferResult
 	}
 	if name == "" {
 		err := &ConfigError{Field: "name", Message: "upload file name is required"}
-		return failedTransferResult(name, req.LocalPath, 0, "", err), err
+		return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 	}
 	if req.Body == nil && strings.TrimSpace(req.LocalPath) == "" {
 		err := &ConfigError{Field: "body", Message: "upload body reader or local path is required"}
-		return failedTransferResult(name, req.LocalPath, 0, "", err), err
+		return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 	}
 
 	policy, err := normalizeConflictPolicy(req.ConflictPolicy)
 	if err != nil {
-		return failedTransferResult(name, req.LocalPath, 0, "", err), err
+		return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 	}
 
 	parentID := strings.TrimSpace(req.ParentNodeID)
 	if parentID == "" && req.AutoResolveRoot {
 		root, rootErr := c.GetRoot(ctx)
 		if rootErr != nil {
-			return failedTransferResult(name, req.LocalPath, 0, "", rootErr), rootErr
+			return failedTransferResult("", name, req.LocalPath, 0, "", rootErr), rootErr
 		}
 		parentID = root.ID
 	}
@@ -188,13 +161,13 @@ func (c *Client) uploadOnce(
 		switch {
 		case seeker != nil:
 			if _, err := seeker.Seek(seekerStart, io.SeekStart); err != nil {
-				return failedTransferResult(name, req.LocalPath, 0, "", err), err
+				return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 			}
 			bodyReader = seeker
 		case strings.TrimSpace(req.LocalPath) != "":
 			f, info, err := openLocalUploadFile(req.LocalPath)
 			if err != nil {
-				return failedTransferResult(name, req.LocalPath, 0, "", err), err
+				return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 			}
 			bodyReader = f
 			closer = f
@@ -207,7 +180,7 @@ func (c *Client) uploadOnce(
 				Endpoint:   "/cdproxy/nodes",
 				Message:    "cannot rename on conflict: upload body is not replayable",
 			}
-			return failedTransferResult(name, req.LocalPath, 0, "", err), err
+			return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 		}
 	} else {
 		if req.Body != nil {
@@ -215,7 +188,7 @@ func (c *Client) uploadOnce(
 		} else {
 			f, info, err := openLocalUploadFile(req.LocalPath)
 			if err != nil {
-				return failedTransferResult(name, req.LocalPath, 0, "", err), err
+				return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 			}
 			bodyReader = f
 			closer = f
@@ -230,14 +203,14 @@ func (c *Client) uploadOnce(
 
 	release, err := c.acquireSem(ctx, c.uploadSem)
 	if err != nil {
-		return failedTransferResult(name, req.LocalPath, 0, "", err), err
+		return failedTransferResult("", name, req.LocalPath, 0, "", err), err
 	}
 	defer release()
 
 	u, err := url.Parse(c.regionCfg.UploadURL)
 	if err != nil {
 		cfgErr := &ConfigError{Field: "upload_url", Message: "invalid upload URL", Cause: err}
-		return failedTransferResult(name, req.LocalPath, 0, "", cfgErr), cfgErr
+		return failedTransferResult("", name, req.LocalPath, 0, "", cfgErr), cfgErr
 	}
 	q := u.Query()
 	q.Set("name", name)
@@ -247,7 +220,7 @@ func (c *Client) uploadOnce(
 	}
 	u.RawQuery = q.Encode()
 
-	stream := &uploadStreamReader{
+	stream := &hashingProgressReader{
 		r:          bodyReader,
 		hasher:     md5.New(),
 		progress:   req.Progress,
@@ -269,7 +242,7 @@ func (c *Client) uploadOnce(
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), reqBody)
 	if err != nil {
 		cfgErr := &ConfigError{Field: "upload_url", Message: "failed to construct upload request", Cause: err}
-		return failedTransferResult(name, req.LocalPath, 0, "", cfgErr), cfgErr
+		return failedTransferResult("", name, req.LocalPath, 0, "", cfgErr), cfgErr
 	}
 	c.setCommonHeaders(httpReq)
 	httpReq.Header.Set("Accept", "application/json")
@@ -285,21 +258,21 @@ func (c *Client) uploadOnce(
 	computedMD5 := hex.EncodeToString(stream.hasher.Sum(nil))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return failedTransferResult(name, req.LocalPath, stream.readBytes, computedMD5, ctxErr), ctxErr
+			return failedTransferResult("", name, req.LocalPath, stream.readBytes, computedMD5, ctxErr), ctxErr
 		}
 		netErr := &TransientNetworkError{
 			Endpoint: "/cdproxy/nodes",
 			Message:  Redact(err.Error()),
 			Cause:    err,
 		}
-		return failedTransferResult(name, req.LocalPath, stream.readBytes, computedMD5, netErr), netErr
+		return failedTransferResult("", name, req.LocalPath, stream.readBytes, computedMD5, netErr), netErr
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return failedTransferResult(name, req.LocalPath, stream.readBytes, computedMD5, ctxErr), ctxErr
+			return failedTransferResult("", name, req.LocalPath, stream.readBytes, computedMD5, ctxErr), ctxErr
 		}
 		netErr := &TransientNetworkError{
 			StatusCode: resp.StatusCode,
@@ -309,16 +282,16 @@ func (c *Client) uploadOnce(
 			Message:    Redact(readErr.Error()),
 			Cause:      readErr,
 		}
-		return failedTransferResult(name, req.LocalPath, stream.readBytes, computedMD5, netErr), netErr
+		return failedTransferResult("", name, req.LocalPath, stream.readBytes, computedMD5, netErr), netErr
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		httpErr := classifyHTTPError("/cdproxy/nodes", resp, respBody, parseRetryAfter(resp.Header))
-		return failedTransferResult(name, req.LocalPath, stream.readBytes, computedMD5, httpErr), httpErr
+		return failedTransferResult("", name, req.LocalPath, stream.readBytes, computedMD5, httpErr), httpErr
 	}
 
 	var node Node
-	if len(bytesTrimSpace(respBody)) > 0 {
+	if len(bytes.TrimSpace(respBody)) > 0 {
 		if err := json.Unmarshal(respBody, &node); err != nil {
 			unconfErr := &PartialResultError{
 				Endpoint: "/cdproxy/nodes",
@@ -383,7 +356,7 @@ func (c *Client) handleConflictSkip(
 				ErrorMessage: Redact(verifyErr.Error()),
 			}, verifyErr
 		}
-		return failedTransferResult(name, failedRes.LocalPath, failedRes.Bytes, failedRes.MD5, verifyErr), verifyErr
+		return failedTransferResult("", name, failedRes.LocalPath, failedRes.Bytes, failedRes.MD5, verifyErr), verifyErr
 	}
 	if verifiedNode == nil {
 		return failedRes, conflictErr
@@ -510,32 +483,6 @@ func (c *Client) handleConflictRename(
 	return res, nil
 }
 
-func disambiguateFileName(name string, index int) string {
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	if stem == "" {
-		return fmt.Sprintf("%s (%d)", name, index)
-	}
-	return fmt.Sprintf("%s (%d)%s", stem, index, ext)
-}
-
-func normalizeConflictPolicy(p ConflictPolicy) (ConflictPolicy, error) {
-	trimmed := ConflictPolicy(strings.ToLower(strings.TrimSpace(string(p))))
-	switch trimmed {
-	case "", ConflictFail:
-		return ConflictFail, nil
-	case ConflictSkip:
-		return ConflictSkip, nil
-	case ConflictRename:
-		return ConflictRename, nil
-	default:
-		return "", &ConfigError{
-			Field:   "conflict_policy",
-			Message: fmt.Sprintf("unsupported conflict policy %q (must be fail, skip, or rename)", p),
-		}
-	}
-}
-
 func detectUploadContentType(explicit, fileName string) string {
 	ct := strings.TrimSpace(explicit)
 	if ct != "" {
@@ -547,45 +494,4 @@ func detectUploadContentType(explicit, fileName string) string {
 		}
 	}
 	return "application/octet-stream"
-}
-
-func openLocalUploadFile(localPath string) (*os.File, os.FileInfo, error) {
-	cleaned := strings.TrimSpace(localPath)
-	f, err := os.Open(cleaned)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if info.IsDir() {
-		_ = f.Close()
-		return nil, nil, &ConfigError{
-			Field:   "local_path",
-			Message: fmt.Sprintf("path %q is a directory", cleaned),
-		}
-	}
-	return f, info, nil
-}
-
-func bytesTrimSpace(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
-}
-
-func failedTransferResult(name, localPath string, nBytes int64, md5Hex string, err error) *TransferResult {
-	msg := ""
-	if err != nil {
-		msg = Redact(err.Error())
-	}
-	return &TransferResult{
-		Status:       TransferFailed,
-		Name:         name,
-		LocalPath:    localPath,
-		Bytes:        nBytes,
-		MD5:          md5Hex,
-		Error:        err,
-		ErrorMessage: msg,
-	}
 }
