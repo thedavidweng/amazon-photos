@@ -59,19 +59,13 @@ func (c *Client) Search(ctx context.Context, opts SearchOptions) (*Page[Node], e
 		searchCtx = "customer"
 	}
 
-	params := baseQueryParams()
-	params.Set("filters", filterExpr)
-	params.Set("limit", strconv.Itoa(limit))
-	params.Set("offset", strconv.Itoa(offset))
+	params := buildListQueryParams(filterExpr, offset, limit, opts.Sort)
 	if !opts.DisableLowResThumb {
 		params.Set("lowResThumbnail", "true")
 	} else {
 		params.Set("lowResThumbnail", "false")
 	}
 	params.Set("searchContext", searchCtx)
-	if strings.TrimSpace(string(opts.Sort)) != "" {
-		params.Set("sort", strings.TrimSpace(string(opts.Sort)))
-	}
 	if strings.TrimSpace(opts.GroupByForTime) != "" {
 		params.Set("groupByForTime", strings.TrimSpace(opts.GroupByForTime))
 	}
@@ -109,7 +103,7 @@ func (c *Client) SearchIter(ctx context.Context, opts SearchOptions) iter.Seq2[N
 			yield(Node{}, err)
 			return
 		}
-		seen := make(map[string]struct{})
+		var seen map[string]struct{}
 		currentOffset := offset
 		for {
 			reqOpts := opts
@@ -123,6 +117,10 @@ func (c *Client) SearchIter(ctx context.Context, opts SearchOptions) iter.Seq2[N
 			if len(p.Items) == 0 {
 				return
 			}
+			if seen == nil {
+				seen = make(map[string]struct{}, max(len(p.Items), min(p.TotalCount, MaxNodeOffsetWindow)))
+			}
+			newCount := 0
 			for i := range p.Items {
 				id := p.Items[i].ID
 				if id != "" {
@@ -131,9 +129,13 @@ func (c *Client) SearchIter(ctx context.Context, opts SearchOptions) iter.Seq2[N
 					}
 					seen[id] = struct{}{}
 				}
+				newCount++
 				if !yield(p.Items[i], nil) {
 					return
 				}
+			}
+			if newCount == 0 {
+				return
 			}
 			if !p.HasMore {
 				return
@@ -163,15 +165,7 @@ func (c *Client) QueryNodes(ctx context.Context, opts NodeQueryOptions) (*Page[N
 		return nil, err
 	}
 
-	params := baseQueryParams()
-	if filterExpr != "" {
-		params.Set("filters", filterExpr)
-	}
-	params.Set("limit", strconv.Itoa(limit))
-	params.Set("offset", strconv.Itoa(offset))
-	if strings.TrimSpace(string(opts.Sort)) != "" {
-		params.Set("sort", strings.TrimSpace(string(opts.Sort)))
-	}
+	params := buildListQueryParams(filterExpr, offset, limit, opts.Sort)
 
 	var resp nodesListResponse
 	if err := c.readNodesJSON(ctx, "/nodes", params, &resp); err != nil {
@@ -244,15 +238,7 @@ func (c *Client) ListChildren(ctx context.Context, parentID string, opts Childre
 		return nil, err
 	}
 
-	params := baseQueryParams()
-	if filterExpr != "" {
-		params.Set("filters", filterExpr)
-	}
-	params.Set("limit", strconv.Itoa(limit))
-	params.Set("offset", strconv.Itoa(offset))
-	if strings.TrimSpace(string(opts.Sort)) != "" {
-		params.Set("sort", strings.TrimSpace(string(opts.Sort)))
-	}
+	params := buildListQueryParams(filterExpr, offset, limit, opts.Sort)
 
 	endpoint := fmt.Sprintf("/nodes/%s/children", url.PathEscape(cleanParentID))
 	var resp nodesListResponse
@@ -282,6 +268,19 @@ func (c *Client) ListAllChildren(ctx context.Context, parentID string, opts Chil
 		reqOpts.Limit = pageLimit
 		return c.ListChildren(ctx, cleanParentID, reqOpts)
 	})
+}
+
+func buildListQueryParams(filterExpr string, offset, limit int, sort SortOrder) url.Values {
+	params := baseQueryParams()
+	if filterExpr != "" {
+		params.Set("filters", filterExpr)
+	}
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("offset", strconv.Itoa(offset))
+	if trimmed := strings.TrimSpace(string(sort)); trimmed != "" {
+		params.Set("sort", trimmed)
+	}
+	return params
 }
 
 func resolveFilterExpr(fb *FilterBuilder, rawFilter, defaultFilter string) (string, error) {
