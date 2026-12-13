@@ -170,7 +170,7 @@ func (c *Client) UploadBatch(ctx context.Context, paths []string, opts BatchUplo
 			})
 		}
 		if res == nil {
-			return *failedTransferResult(f.name, f.path, 0, "", upErr), upErr
+			return *failedTransferResult("", f.name, f.path, 0, "", upErr), upErr
 		}
 		return *res, upErr
 	})
@@ -238,14 +238,14 @@ func (c *Client) DownloadBatch(ctx context.Context, nodeIDs []string, opts Batch
 			var nfErr *NotFoundError
 			if errors.As(metaErr, &nfErr) || errors.Is(metaErr, context.Canceled) || errors.Is(metaErr, context.DeadlineExceeded) {
 				doneCount.Add(1)
-				return *failedDownloadResult(nodeID, "", 0, "", metaErr), metaErr
+				return *failedTransferResult(nodeID, "", "", 0, "", metaErr), metaErr
 			}
 			var authErr *AuthenticationError
 			var permErr *PermissionError
 			var rlErr *RateLimitError
 			if errors.As(metaErr, &authErr) || errors.As(metaErr, &permErr) || errors.As(metaErr, &rlErr) {
 				doneCount.Add(1)
-				return *failedDownloadResult(nodeID, "", 0, "", metaErr), metaErr
+				return *failedTransferResult(nodeID, "", "", 0, "", metaErr), metaErr
 			}
 		} else if metaNode != nil {
 			nodeMeta = metaNode
@@ -281,7 +281,7 @@ func (c *Client) DownloadBatch(ctx context.Context, nodeIDs []string, opts Batch
 			})
 		}
 		if res == nil {
-			return *failedDownloadResult(nodeID, fileName, 0, "", dlErr), dlErr
+			return *failedTransferResult(nodeID, fileName, "", 0, "", dlErr), dlErr
 		}
 		if nodeMeta != nil && res.Node == nil {
 			res.Node = nodeMeta
@@ -370,6 +370,14 @@ func runBatchWorkers(
 	}
 }
 
+func appendLocalFileEntry(files []localFileEntry, seen map[string]bool, path, name string, size int64) []localFileEntry {
+	if seen[path] {
+		return files
+	}
+	seen[path] = true
+	return append(files, localFileEntry{path: path, name: name, size: size})
+}
+
 func collectUploadFiles(paths []string, recursive, mediaOnly bool) ([]localFileEntry, error) {
 	seen := make(map[string]bool)
 	var files []localFileEntry
@@ -388,14 +396,7 @@ func collectUploadFiles(paths []string, recursive, mediaOnly bool) ([]localFileE
 			if mediaOnly && !IsMediaFileName(info.Name()) {
 				continue
 			}
-			if !seen[cleaned] {
-				seen[cleaned] = true
-				files = append(files, localFileEntry{
-					path: cleaned,
-					name: info.Name(),
-					size: info.Size(),
-				})
-			}
+			files = appendLocalFileEntry(files, seen, cleaned, info.Name(), info.Size())
 			continue
 		}
 
@@ -420,15 +421,7 @@ func collectUploadFiles(paths []string, recursive, mediaOnly bool) ([]localFileE
 				if statErr != nil {
 					return statErr
 				}
-				normEntry := filepath.Clean(entryPath)
-				if !seen[normEntry] {
-					seen[normEntry] = true
-					files = append(files, localFileEntry{
-						path: normEntry,
-						name: fi.Name(),
-						size: fi.Size(),
-					})
-				}
+				files = appendLocalFileEntry(files, seen, filepath.Clean(entryPath), fi.Name(), fi.Size())
 				return nil
 			})
 			if walkErr != nil {
@@ -450,15 +443,7 @@ func collectUploadFiles(paths []string, recursive, mediaOnly bool) ([]localFileE
 				if statErr != nil {
 					return nil, statErr
 				}
-				entryPath := filepath.Join(cleaned, d.Name())
-				if !seen[entryPath] {
-					seen[entryPath] = true
-					files = append(files, localFileEntry{
-						path: entryPath,
-						name: fi.Name(),
-						size: fi.Size(),
-					})
-				}
+				files = appendLocalFileEntry(files, seen, filepath.Join(cleaned, d.Name()), fi.Name(), fi.Size())
 			}
 		}
 	}

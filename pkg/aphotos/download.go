@@ -7,12 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,34 +29,34 @@ type DownloadRequest struct {
 
 func (c *Client) Download(ctx context.Context, req DownloadRequest) (*TransferResult, error) {
 	if err := ctx.Err(); err != nil {
-		return failedDownloadResult(req.NodeID, req.FileName, 0, "", err), err
+		return failedTransferResult(req.NodeID, req.FileName, "", 0, "", err), err
 	}
 
 	nodeID := strings.TrimSpace(req.NodeID)
 	if nodeID == "" {
 		err := &ConfigError{Field: "node_id", Message: "download node ID is required"}
-		return failedDownloadResult("", req.FileName, 0, "", err), err
+		return failedTransferResult("", req.FileName, "", 0, "", err), err
 	}
 	destDir := strings.TrimSpace(req.DestDir)
 	if destDir == "" {
 		err := &ConfigError{Field: "dest_dir", Message: "download destination directory is required"}
-		return failedDownloadResult(nodeID, req.FileName, 0, "", err), err
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", err), err
 	}
 	policy, err := normalizeConflictPolicy(req.ConflictPolicy)
 	if err != nil {
-		return failedDownloadResult(nodeID, req.FileName, 0, "", err), err
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", err), err
 	}
 	req.ConflictPolicy = policy
 
 	cleanDestDir := filepath.Clean(destDir)
 	if err := os.MkdirAll(cleanDestDir, 0o755); err != nil {
-		return failedDownloadResult(nodeID, req.FileName, 0, "", err), err
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", err), err
 	}
 
 	if explicitName := sanitizeSingleFileName(req.FileName); explicitName != "" && policy != ConflictRename {
 		explicitPath, pathErr := joinWithinDir(cleanDestDir, explicitName)
 		if pathErr != nil {
-			return failedDownloadResult(nodeID, explicitName, 0, "", pathErr), pathErr
+			return failedTransferResult(nodeID, explicitName, "", 0, "", pathErr), pathErr
 		}
 		if info, statErr := os.Stat(explicitPath); statErr == nil {
 			return resolveExistingDownloadFile(nodeID, explicitName, explicitPath, info.Size(), policy)
@@ -68,7 +66,7 @@ func (c *Client) Download(ctx context.Context, req DownloadRequest) (*TransferRe
 	if ownerID == "" {
 		root, err := c.GetRoot(ctx)
 		if err != nil {
-			return failedDownloadResult(nodeID, req.FileName, 0, "", err), err
+			return failedTransferResult(nodeID, req.FileName, "", 0, "", err), err
 		}
 		ownerID = strings.TrimSpace(root.OwnerID)
 		if ownerID == "" {
@@ -76,7 +74,7 @@ func (c *Client) Download(ctx context.Context, req DownloadRequest) (*TransferRe
 				Endpoint: "/nodes",
 				Message:  "root node response missing ownerId required for download",
 			}
-			return failedDownloadResult(nodeID, req.FileName, 0, "", err), err
+			return failedTransferResult(nodeID, req.FileName, "", 0, "", err), err
 		}
 	}
 
@@ -92,7 +90,7 @@ func (c *Client) Download(ctx context.Context, req DownloadRequest) (*TransferRe
 	var lastErr error
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return failedDownloadResult(nodeID, req.FileName, 0, "", err), err
+			return failedTransferResult(nodeID, req.FileName, "", 0, "", err), err
 		}
 
 		res, retryable, err := c.downloadAttempt(ctx, dlClient, endpointPath, fullURL, cleanDestDir, nodeID, req)
@@ -109,7 +107,7 @@ func (c *Client) Download(ctx context.Context, req DownloadRequest) (*TransferRe
 			retryAfter = rlErr.RetryAfter
 		}
 		if wErr := c.waitRetry(ctx, attempt, retryAfter); wErr != nil {
-			return failedDownloadResult(nodeID, req.FileName, 0, "", wErr), wErr
+			return failedTransferResult(nodeID, req.FileName, "", 0, "", wErr), wErr
 		}
 	}
 
@@ -145,28 +143,28 @@ func (c *Client) downloadAttempt(
 ) (*TransferResult, bool, error) {
 	release, err := c.acquireSem(ctx, c.metaSem)
 	if err != nil {
-		return failedDownloadResult(nodeID, req.FileName, 0, "", err), false, err
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", err), false, err
 	}
 	defer release()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, http.NoBody)
 	if err != nil {
 		cfgErr := &ConfigError{Field: "endpoint", Message: "failed to construct download request", Cause: err}
-		return failedDownloadResult(nodeID, req.FileName, 0, "", cfgErr), false, cfgErr
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", cfgErr), false, cfgErr
 	}
 	c.setCommonHeaders(httpReq)
 
 	resp, err := dlClient.Do(httpReq)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return failedDownloadResult(nodeID, req.FileName, 0, "", ctxErr), false, ctxErr
+			return failedTransferResult(nodeID, req.FileName, "", 0, "", ctxErr), false, ctxErr
 		}
 		netErr := &TransientNetworkError{
 			Endpoint: endpointPath,
 			Message:  Redact(err.Error()),
 			Cause:    err,
 		}
-		return failedDownloadResult(nodeID, req.FileName, 0, "", netErr), true, netErr
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", netErr), true, netErr
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -175,7 +173,7 @@ func (c *Client) downloadAttempt(
 		retryAfter := parseRetryAfter(resp.Header)
 		httpErr := classifyHTTPError(endpointPath, resp, errBody, retryAfter)
 		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return failedDownloadResult(nodeID, req.FileName, 0, "", httpErr), retryable, httpErr
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", httpErr), retryable, httpErr
 	}
 	if resp.StatusCode != http.StatusOK {
 		protoErr := &RemoteProtocolError{
@@ -184,13 +182,13 @@ func (c *Client) downloadAttempt(
 			RequestID:  extractRequestID(resp.Header),
 			Message:    fmt.Sprintf("unexpected HTTP status %d on download", resp.StatusCode),
 		}
-		return failedDownloadResult(nodeID, req.FileName, 0, "", protoErr), false, protoErr
+		return failedTransferResult(nodeID, req.FileName, "", 0, "", protoErr), false, protoErr
 	}
 
 	safeName := resolveDownloadFileName(req.FileName, resp.Header.Get("Content-Disposition"), nodeID)
 	finalPath, err := joinWithinDir(cleanDestDir, safeName)
 	if err != nil {
-		return failedDownloadResult(nodeID, safeName, 0, "", err), false, err
+		return failedTransferResult(nodeID, safeName, "", 0, "", err), false, err
 	}
 	if req.ConflictPolicy != ConflictRename {
 		if info, statErr := os.Stat(finalPath); statErr == nil {
@@ -211,7 +209,7 @@ func (c *Client) downloadAttempt(
 
 	tmpFile, err := os.CreateTemp(cleanDestDir, ".aphotos-dl-*.part")
 	if err != nil {
-		return failedDownloadResult(nodeID, safeName, 0, "", err), false, err
+		return failedTransferResult(nodeID, safeName, "", 0, "", err), false, err
 	}
 	tmpPath := tmpFile.Name()
 	cleanupTmp := func() {
@@ -220,7 +218,7 @@ func (c *Client) downloadAttempt(
 	}
 
 	hasher := md5.New()
-	stream := &uploadStreamReader{
+	stream := &hashingProgressReader{
 		r:          resp.Body,
 		hasher:     hasher,
 		progress:   req.Progress,
@@ -238,12 +236,12 @@ func (c *Client) downloadAttempt(
 		})
 	}
 
-	written, copyErr := io.Copy(tmpFile, stream)
+	written, copyErr := pooledCopy(tmpFile, stream)
 	computedMD5 := hex.EncodeToString(hasher.Sum(nil))
 	if copyErr != nil {
 		cleanupTmp()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return failedDownloadResult(nodeID, safeName, written, computedMD5, ctxErr), false, ctxErr
+			return failedTransferResult(nodeID, safeName, "", written, computedMD5, ctxErr), false, ctxErr
 		}
 		netErr := &TransientNetworkError{
 			StatusCode: resp.StatusCode,
@@ -252,12 +250,12 @@ func (c *Client) downloadAttempt(
 			Message:    Redact(copyErr.Error()),
 			Cause:      copyErr,
 		}
-		return failedDownloadResult(nodeID, safeName, written, computedMD5, netErr), true, netErr
+		return failedTransferResult(nodeID, safeName, "", written, computedMD5, netErr), true, netErr
 	}
 
 	if err := ctx.Err(); err != nil {
 		cleanupTmp()
-		return failedDownloadResult(nodeID, safeName, written, computedMD5, err), false, err
+		return failedTransferResult(nodeID, safeName, "", written, computedMD5, err), false, err
 	}
 
 	if contentLen >= 0 && written != contentLen {
@@ -268,7 +266,7 @@ func (c *Client) downloadAttempt(
 			RequestID:  extractRequestID(resp.Header),
 			Message:    fmt.Sprintf("truncated download body: got %d bytes, Content-Length was %d", written, contentLen),
 		}
-		return failedDownloadResult(nodeID, safeName, written, computedMD5, truncErr), true, truncErr
+		return failedTransferResult(nodeID, safeName, "", written, computedMD5, truncErr), true, truncErr
 	}
 
 	if req.ExpectedSize > 0 && written != req.ExpectedSize {
@@ -279,7 +277,7 @@ func (c *Client) downloadAttempt(
 			RequestID:  extractRequestID(resp.Header),
 			Message:    fmt.Sprintf("downloaded size mismatch: got %d bytes, expected %d", written, req.ExpectedSize),
 		}
-		return failedDownloadResult(nodeID, safeName, written, computedMD5, sizeErr), false, sizeErr
+		return failedTransferResult(nodeID, safeName, "", written, computedMD5, sizeErr), false, sizeErr
 	}
 
 	md5Verified := false
@@ -292,20 +290,20 @@ func (c *Client) downloadAttempt(
 				RequestID:  extractRequestID(resp.Header),
 				Message:    fmt.Sprintf("downloaded MD5 mismatch: got %s, expected %s", computedMD5, expectedMD5),
 			}
-			return failedDownloadResult(nodeID, safeName, written, computedMD5, md5Err), false, md5Err
+			return failedTransferResult(nodeID, safeName, "", written, computedMD5, md5Err), false, md5Err
 		}
 		md5Verified = true
 	}
 
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return failedDownloadResult(nodeID, safeName, written, computedMD5, err), false, err
+		return failedTransferResult(nodeID, safeName, "", written, computedMD5, err), false, err
 	}
 
 	resolvedName, resolvedPath, skipped, err := finalizeDownloadTempFile(tmpPath, cleanDestDir, safeName, req.ConflictPolicy)
 	if err != nil {
 		_ = os.Remove(tmpPath)
-		return failedDownloadResult(nodeID, safeName, written, computedMD5, err), false, err
+		return failedTransferResult(nodeID, safeName, "", written, computedMD5, err), false, err
 	}
 	if skipped {
 		return &TransferResult{
@@ -353,196 +351,7 @@ func resolveExistingDownloadFile(nodeID, name, path string, size int64, policy C
 		ConflictingNodeID: nodeID,
 		Message:           fmt.Sprintf("local file %q already exists at %s", name, path),
 	}
-	res := failedDownloadResult(nodeID, name, 0, "", conflictErr)
+	res := failedTransferResult(nodeID, name, "", 0, "", conflictErr)
 	res.LocalPath = path
 	return res, conflictErr
-}
-
-func finalizeDownloadTempFile(tmpPath, cleanDestDir, safeName string, policy ConflictPolicy) (resolvedName, resolvedPath string, skipped bool, err error) {
-	maxAttempts := 1
-	if policy == ConflictRename {
-		maxAttempts = 10000
-	}
-	for attempt := range maxAttempts {
-		candName := safeName
-		if attempt > 0 {
-			candName = disambiguateFileName(safeName, attempt)
-		}
-		candPath, err := joinWithinDir(cleanDestDir, candName)
-		if err != nil {
-			return safeName, "", false, err
-		}
-		err = atomicClaimAndMoveFile(tmpPath, candPath)
-		if err == nil {
-			return candName, candPath, false, nil
-		}
-		if errors.Is(err, os.ErrExist) {
-			switch policy {
-			case ConflictSkip:
-				_ = os.Remove(tmpPath)
-				return candName, candPath, true, nil
-			case ConflictRename:
-				continue
-			default:
-				return candName, candPath, false, &ConflictError{
-					Endpoint: "/nodes/contentRedirection",
-					Message:  fmt.Sprintf("local file %q already exists at %s", candName, candPath),
-				}
-			}
-		}
-		return candName, candPath, false, err
-	}
-	return safeName, "", false, &ConflictError{
-		Endpoint: "/nodes/contentRedirection",
-		Message:  fmt.Sprintf("exhausted conflict rename attempts for %q", safeName),
-	}
-}
-
-func atomicClaimAndMoveFile(tmpPath, destPath string) error {
-	if err := os.Link(tmpPath, destPath); err == nil {
-		_ = os.Remove(tmpPath)
-		return nil
-	} else if errors.Is(err, os.ErrExist) {
-		return os.ErrExist
-	}
-
-	dst, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return os.ErrExist
-		}
-		return err
-	}
-	src, err := os.Open(tmpPath)
-	if err != nil {
-		_ = dst.Close()
-		_ = os.Remove(destPath)
-		return err
-	}
-	_, copyErr := io.Copy(dst, src)
-	_ = src.Close()
-	closeErr := dst.Close()
-	if copyErr != nil {
-		_ = os.Remove(destPath)
-		return copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(destPath)
-		return closeErr
-	}
-	_ = os.Remove(tmpPath)
-	return nil
-}
-
-func resolveDownloadFileName(explicitName, contentDisposition, nodeID string) string {
-	for _, candidate := range []string{
-		strings.TrimSpace(explicitName),
-		parseDispositionFileName(contentDisposition),
-		strings.TrimSpace(nodeID),
-	} {
-		if safe := sanitizeSingleFileName(candidate); safe != "" {
-			return safe
-		}
-	}
-	return "download.bin"
-}
-
-func parseDispositionFileName(headerVal string) string {
-	h := strings.TrimSpace(headerVal)
-	if h == "" {
-		return ""
-	}
-	if _, params, err := mime.ParseMediaType(h); err == nil {
-		if fn := strings.TrimSpace(params["filename"]); fn != "" {
-			return fn
-		}
-		if fnStar := strings.TrimSpace(params["filename*"]); fnStar != "" {
-			return fnStar
-		}
-	}
-	for part := range strings.SplitSeq(h, ";") {
-		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(kv[0]))
-		val := strings.Trim(strings.TrimSpace(kv[1]), `"'`)
-		if key == "filename*" {
-			if idx := strings.Index(val, "''"); idx >= 0 {
-				val = val[idx+2:]
-			}
-			if decoded, err := url.PathUnescape(val); err == nil && strings.TrimSpace(decoded) != "" {
-				return decoded
-			}
-		}
-		if key == "filename" && val != "" {
-			return val
-		}
-	}
-	return ""
-}
-
-func sanitizeSingleFileName(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, s)
-	s = strings.ReplaceAll(s, `\`, `/`)
-	if len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' {
-		s = s[2:]
-	}
-	parts := strings.Split(s, "/")
-	base := ""
-	for _, part := range slices.Backward(parts) {
-		p := strings.TrimSpace(part)
-		if p != "" && p != "." && p != ".." {
-			base = p
-			break
-		}
-	}
-	base = filepath.Base(base)
-	if base == "" || base == "." || base == ".." || base == "/" || base == `\` {
-		return ""
-	}
-	return base
-}
-
-func joinWithinDir(cleanDestDir, safeName string) (string, error) {
-	if safeName == "" || safeName == "." || safeName == ".." || strings.ContainsAny(safeName, `/\`) {
-		return "", &ConfigError{
-			Field:   "file_name",
-			Message: fmt.Sprintf("unsafe download file name %q", safeName),
-		}
-	}
-	joined := filepath.Join(cleanDestDir, safeName)
-	rel, err := filepath.Rel(cleanDestDir, joined)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.Dir(joined) != cleanDestDir {
-		return "", &ConfigError{
-			Field:   "file_name",
-			Message: fmt.Sprintf("download path %q escapes destination directory", safeName),
-		}
-	}
-	return joined, nil
-}
-
-func failedDownloadResult(nodeID, name string, nBytes int64, md5Hex string, err error) *TransferResult {
-	msg := ""
-	if err != nil {
-		msg = Redact(err.Error())
-	}
-	return &TransferResult{
-		Status:       TransferFailed,
-		NodeID:       nodeID,
-		Name:         name,
-		Bytes:        nBytes,
-		MD5:          md5Hex,
-		Error:        err,
-		ErrorMessage: msg,
-	}
 }
