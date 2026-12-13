@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -661,10 +662,20 @@ func TestTrash_BatchMoveAndRestore(t *testing.T) {
 		var batches [][]string
 		var payloads []map[string]any
 
+		patched := false
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/drive/v1/nodes/") {
+				status := "AVAILABLE"
+				if patched {
+					status = "TRASH"
+				}
+				id := strings.TrimPrefix(req.URL.Path, "/drive/v1/nodes/")
+				return jsonResponse(req, http.StatusOK, fmt.Sprintf(`{"id":%q,"kind":"FILE","status":%q}`, id, status)), nil
+			}
 			if req.Method != http.MethodPatch || req.URL.Path != "/drive/v1/trash" {
 				t.Fatalf("unexpected %s %s, want PATCH /drive/v1/trash", req.Method, req.URL.Path)
 			}
+			patched = true
 			raw, _ := io.ReadAll(req.Body)
 			var body map[string]any
 			_ = json.Unmarshal(raw, &body)
@@ -807,6 +818,204 @@ func TestAlbumsSettingsTrash_ValidationAndPartialFailures(t *testing.T) {
 		}
 		if len(nodes) != 1 || nodes[0].ID != "n-1" {
 			t.Fatalf("expected first completed node returned, got %+v", nodes)
+		}
+	})
+}
+
+func TestDeleteAlbum(t *testing.T) {
+	t.Run("deletes via DELETE /nodes/{id} and verifies read-back 404", func(t *testing.T) {
+		var calls []string
+		getCount := 0
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls = append(calls, req.Method+" "+req.URL.Path)
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/drive/v1/nodes/alb-1":
+				getCount++
+				if getCount == 1 {
+					return jsonResponse(req, http.StatusOK, `{"id":"alb-1","name":"Trip","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+				}
+				return jsonResponse(req, http.StatusNotFound, `{"message":"node not found"}`), nil
+			case req.Method == http.MethodDelete && req.URL.Path == "/drive/v1/nodes/alb-1":
+				return jsonResponse(req, http.StatusAccepted, `{}`), nil
+			default:
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			}
+		})
+
+		client := newTestClient(t, rt)
+		if err := client.DeleteAlbum(context.Background(), "alb-1"); err != nil {
+			t.Fatalf("DeleteAlbum returned error: %v", err)
+		}
+		want := []string{"GET /drive/v1/nodes/alb-1", "DELETE /drive/v1/nodes/alb-1", "GET /drive/v1/nodes/alb-1"}
+		if len(calls) != len(want) {
+			t.Fatalf("got calls %v, want %v", calls, want)
+		}
+		for i := range want {
+			if calls[i] != want[i] {
+				t.Fatalf("call %d = %q, want %q", i, calls[i], want[i])
+			}
+		}
+	})
+
+	t.Run("rejects non-album kinds without issuing DELETE", func(t *testing.T) {
+		deleteIssued := false
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete {
+				deleteIssued = true
+				return jsonResponse(req, http.StatusAccepted, `{}`), nil
+			}
+			return jsonResponse(req, http.StatusOK, `{"id":"photo-1","kind":"FILE","status":"AVAILABLE"}`), nil
+		})
+
+		client := newTestClient(t, rt)
+		err := client.DeleteAlbum(context.Background(), "photo-1")
+		if err == nil {
+			t.Fatalf("expected error deleting a FILE node")
+		}
+		kindErr, ok := errors.AsType[*aphotos.UnsupportedNodeKindError](err)
+		if !ok {
+			t.Fatalf("expected UnsupportedNodeKindError, got %T (%v)", err, err)
+		}
+		if kindErr.Kind != aphotos.NodeKindFile || kindErr.NodeID != "photo-1" {
+			t.Fatalf("unexpected kind error: %+v", kindErr)
+		}
+		if deleteIssued {
+			t.Fatalf("DELETE must not be issued for non-album nodes")
+		}
+	})
+
+	t.Run("fails when album is still readable after delete", func(t *testing.T) {
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete {
+				return jsonResponse(req, http.StatusAccepted, `{}`), nil
+			}
+			return jsonResponse(req, http.StatusOK, `{"id":"alb-1","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+		})
+
+		client := newTestClient(t, rt)
+		err := client.DeleteAlbum(context.Background(), "alb-1")
+		if err == nil {
+			t.Fatalf("expected verification error when album survives delete")
+		}
+		if _, ok := errors.AsType[*aphotos.RemoteProtocolError](err); !ok {
+			t.Fatalf("expected RemoteProtocolError, got %T (%v)", err, err)
+		}
+	})
+
+	t.Run("propagates DELETE errors", func(t *testing.T) {
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete {
+				return jsonResponse(req, http.StatusForbidden, `{"message":"forbidden"}`), nil
+			}
+			return jsonResponse(req, http.StatusOK, `{"id":"alb-1","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+		})
+
+		client := newTestClient(t, rt)
+		err := client.DeleteAlbum(context.Background(), "alb-1")
+		if _, ok := errors.AsType[*aphotos.PermissionError](err); !ok {
+			t.Fatalf("expected PermissionError, got %T (%v)", err, err)
+		}
+	})
+
+	t.Run("propagates read-back non-404 errors", func(t *testing.T) {
+		getCount := 0
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete {
+				return jsonResponse(req, http.StatusAccepted, `{}`), nil
+			}
+			getCount++
+			if getCount == 1 {
+				return jsonResponse(req, http.StatusOK, `{"id":"alb-1","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+			}
+			return jsonResponse(req, http.StatusInternalServerError, `{"message":"boom"}`), nil
+		})
+
+		client := newTestClient(t, rt)
+		err := client.DeleteAlbum(context.Background(), "alb-1")
+		if _, ok := errors.AsType[*aphotos.TransientNetworkError](err); !ok {
+			t.Fatalf("expected TransientNetworkError, got %T (%v)", err, err)
+		}
+	})
+
+	t.Run("requires album ID", func(t *testing.T) {
+		nopRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("unexpected network call: %s %s", req.Method, req.URL.Path)
+			return nil, nil
+		})
+		client := newTestClient(t, nopRT)
+		if err := client.DeleteAlbum(context.Background(), "  "); err == nil {
+			t.Fatalf("expected ConfigError for empty album ID")
+		}
+	})
+}
+
+func TestMoveToTrashKindRejectionAndVerification(t *testing.T) {
+	t.Run("rejects VISUAL_COLLECTION before PATCH and points to albums delete", func(t *testing.T) {
+		patchIssued := false
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPatch {
+				patchIssued = true
+				return jsonResponse(req, http.StatusOK, `{}`), nil
+			}
+			return jsonResponse(req, http.StatusOK, `{"id":"alb-1","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+		})
+
+		client := newTestClient(t, rt)
+		err := client.MoveToTrash(context.Background(), []string{"alb-1"})
+		if err == nil {
+			t.Fatalf("expected error trashing an album")
+		}
+		kindErr, ok := errors.AsType[*aphotos.UnsupportedNodeKindError](err)
+		if !ok {
+			t.Fatalf("expected UnsupportedNodeKindError, got %T (%v)", err, err)
+		}
+		if kindErr.Kind != aphotos.NodeKindVisualCollection {
+			t.Fatalf("unexpected kind: %q", kindErr.Kind)
+		}
+		if !strings.Contains(err.Error(), "albums delete") {
+			t.Fatalf("error should point to albums delete, got %q", err.Error())
+		}
+		if patchIssued {
+			t.Fatalf("PATCH /trash must not be issued for albums")
+		}
+	})
+
+	t.Run("verifies post-state and fails when node is not trashed", func(t *testing.T) {
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPatch {
+				return jsonResponse(req, http.StatusOK, `{}`), nil
+			}
+			return jsonResponse(req, http.StatusOK, `{"id":"node-1","kind":"FILE","status":"AVAILABLE"}`), nil
+		})
+
+		client := newTestClient(t, rt)
+		err := client.MoveToTrash(context.Background(), []string{"node-1"})
+		if err == nil {
+			t.Fatalf("expected verification error when node stays AVAILABLE")
+		}
+		if _, ok := errors.AsType[*aphotos.RemoteProtocolError](err); !ok {
+			t.Fatalf("expected RemoteProtocolError, got %T (%v)", err, err)
+		}
+	})
+
+	t.Run("succeeds when node reads back as TRASH", func(t *testing.T) {
+		patched := false
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPatch {
+				patched = true
+				return jsonResponse(req, http.StatusOK, `{}`), nil
+			}
+			status := "AVAILABLE"
+			if patched {
+				status = "TRASH"
+			}
+			return jsonResponse(req, http.StatusOK, fmt.Sprintf(`{"id":"node-1","kind":"FILE","status":%q}`, status)), nil
+		})
+
+		client := newTestClient(t, rt)
+		if err := client.MoveToTrash(context.Background(), []string{"node-1"}); err != nil {
+			t.Fatalf("MoveToTrash returned error: %v", err)
 		}
 	})
 }

@@ -226,12 +226,21 @@ Remove one or more media nodes from an album.
 
 Rename an album.
 
+#### `aphotos albums delete <album-id...>`
+
+Permanently delete one or more albums via `DELETE /drive/v1/nodes/{id}` with read-back verification. Member photos are not deleted; only the album is dropped, and the deletion is not restorable from trash. Refuses non-album node IDs (`VALIDATION_FAILED`). Requires `--confirm` (exits with code `6` `CONFIRMATION_REQUIRED` if omitted).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--confirm` | `false` | Confirm permanent album deletion |
+
 ```sh
 aphotos albums list
 aphotos albums create "Summer 2026" NODE_1 NODE_2
 aphotos albums add ALBUM_ID NODE_3
 aphotos albums remove ALBUM_ID NODE_2
 aphotos albums rename ALBUM_ID "Summer Trip 2026"
+aphotos albums delete ALBUM_ID --confirm
 ```
 
 ---
@@ -316,7 +325,7 @@ List, move to trash, or restore nodes from trash. Permanent purge (`POST /bulk/n
 
 #### `aphotos trash add <node-id...>`
 
-Move node(s) to trash in chunks of up to 50 IDs per request. Requires `--confirm` (exits with code `6` `CONFIRMATION_REQUIRED` if omitted).
+Move node(s) to trash in chunks of up to 50 IDs per request. Requires `--confirm` (exits with code `6` `CONFIRMATION_REQUIRED` if omitted). Only `FILE` and `FOLDER` nodes can be trashed: albums (`VISUAL_COLLECTION`) are rejected with `VALIDATION_FAILED` pointing to `aphotos albums delete`, because `PATCH /drive/v1/trash` silently ignores them. After the move, each node's status is read back and must be `TRASH`, otherwise the command fails with `REMOTE_PROTOCOL_ERROR` instead of silently reporting success.
 
 | Flag | Default | Description |
 |---|---|---|

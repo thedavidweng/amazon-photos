@@ -233,6 +233,16 @@ func FromError(err error) *CommandError {
 		return ce
 	}
 
+	if kindErr, ok := errors.AsType[*aphotos.UnsupportedNodeKindError](err); ok {
+		details := map[string]any{
+			"node_id": aphotos.Redact(kindErr.NodeID),
+			"kind":    aphotos.Redact(string(kindErr.Kind)),
+		}
+		ce := NewCommandErrorWithDetails(ErrValidationFailed, kindErr.Error(), details)
+		ce.Cause = err
+		return ce
+	}
+
 	if nfErr, ok := errors.AsType[*aphotos.NotFoundError](err); ok {
 		details := httpDetails(nfErr.Endpoint, nfErr.StatusCode, nfErr.RequestID)
 		if nfErr.NodeID != "" {

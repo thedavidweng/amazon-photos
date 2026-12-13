@@ -2,6 +2,7 @@ package aphotos
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -90,6 +91,23 @@ func (c *Client) MoveToTrash(ctx context.Context, nodeIDs []string) error {
 		return err
 	}
 
+	// PATCH /trash accepts VISUAL_COLLECTION nodes with 2xx but never trashes
+	// them, so kinds are validated up front and the post-state is read back.
+	for _, id := range cleaned {
+		node, err := c.GetNode(ctx, id)
+		if err != nil {
+			return err
+		}
+		if node.Kind != NodeKindFile && node.Kind != NodeKindFolder {
+			return &UnsupportedNodeKindError{
+				NodeID:    id,
+				Kind:      node.Kind,
+				Operation: "trash add",
+				Message:   fmt.Sprintf("node %s has kind %q, which cannot be moved to trash; use 'aphotos albums delete' for albums", id, string(node.Kind)),
+			}
+		}
+	}
+
 	for start := 0; start < len(cleaned); start += MaxTrashBatchSize {
 		end := min(start+MaxTrashBatchSize, len(cleaned))
 		batch := cleaned[start:end]
@@ -104,6 +122,19 @@ func (c *Client) MoveToTrash(ctx context.Context, nodeIDs []string) error {
 		}
 		if err := c.doMutateJSON(ctx, http.MethodPatch, "/trash", payload, nil); err != nil {
 			return err
+		}
+	}
+
+	for _, id := range cleaned {
+		node, err := c.GetNode(ctx, id)
+		if err != nil {
+			return err
+		}
+		if node.Status != NodeStatusTrash {
+			return &RemoteProtocolError{
+				Endpoint: "/trash",
+				Message:  fmt.Sprintf("node %s still has status %q after move to trash", id, string(node.Status)),
+			}
 		}
 	}
 	return nil

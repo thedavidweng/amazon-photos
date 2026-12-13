@@ -34,3 +34,5 @@ Photos uploaded years after they were taken have a recent `createdDate` and an o
 ## No Permanent Purge in v1
 
 Amazon's internal web API includes a permanent purge endpoint (`POST /bulk/nodes/purge`), which irreversibly deletes media bypassing trash retention. To prevent accidental data loss, `amazon-photos` intentionally omits permanent purge and provides only reversible trash operations (`MoveToTrash` and `RestoreFromTrash`, with `--confirm` required on `aphotos trash add`).
+
+`PATCH /drive/v1/trash` accepts album (`VISUAL_COLLECTION`) node IDs with a 2xx response but never moves them to trash. `MoveToTrash` therefore rejects non-`FILE`/`FOLDER` kinds up front (`*UnsupportedNodeKindError`) and reads back every node's status after the move, failing with `*RemoteProtocolError` when a node is not in `TRASH`. Albums are instead deleted with `DELETE /drive/v1/nodes/{id}` (`DeleteAlbum`, `aphotos albums delete --confirm`), which is permanent and not restorable from trash but leaves member photos untouched; the delete is verified by reading the node back and requiring a 404.

@@ -2,6 +2,7 @@ package aphotos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -211,6 +212,45 @@ func (c *Client) patchAlbumMembers(ctx context.Context, albumID, op string, node
 		ContentType:     "JSON",
 	}
 	return c.doMutateJSON(ctx, http.MethodPatch, path, payload, nil)
+}
+
+func (c *Client) DeleteAlbum(ctx context.Context, albumID string) error {
+	trimmedID := strings.TrimSpace(albumID)
+	if trimmedID == "" {
+		return &ConfigError{
+			Field:   "album_id",
+			Message: "album ID is required",
+		}
+	}
+
+	node, err := c.GetNode(ctx, trimmedID)
+	if err != nil {
+		return err
+	}
+	if node.Kind != NodeKindVisualCollection {
+		return &UnsupportedNodeKindError{
+			NodeID:    trimmedID,
+			Kind:      node.Kind,
+			Operation: "albums delete",
+			Message:   fmt.Sprintf("node %s has kind %q, not VISUAL_COLLECTION; refusing permanent delete of a non-album node", trimmedID, string(node.Kind)),
+		}
+	}
+
+	path := fmt.Sprintf("/nodes/%s", url.PathEscape(trimmedID))
+	if err := c.doMutateJSON(ctx, http.MethodDelete, path, nil, nil); err != nil {
+		return err
+	}
+
+	if _, err := c.GetNode(ctx, trimmedID); err != nil {
+		if _, ok := errors.AsType[*NotFoundError](err); ok {
+			return nil
+		}
+		return err
+	}
+	return &RemoteProtocolError{
+		Endpoint: path,
+		Message:  fmt.Sprintf("album %s still readable after delete", trimmedID),
+	}
 }
 
 func (c *Client) RenameNode(ctx context.Context, nodeID, newName string) (*Node, error) {

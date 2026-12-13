@@ -114,6 +114,26 @@ func (e *NotFoundError) Unwrap() error {
 	return e.Cause
 }
 
+type UnsupportedNodeKindError struct {
+	NodeID    string
+	Kind      NodeKind
+	Operation string
+	Message   string
+	Cause     error
+}
+
+func (e *UnsupportedNodeKindError) Error() string {
+	msg := Redact(e.Message)
+	if msg == "" {
+		msg = fmt.Sprintf("node %s has unsupported kind %q for %s", Redact(e.NodeID), Redact(string(e.Kind)), Redact(e.Operation))
+	}
+	return fmt.Sprintf("aphotos unsupported node kind: %s", msg)
+}
+
+func (e *UnsupportedNodeKindError) Unwrap() error {
+	return e.Cause
+}
+
 type ConflictError struct {
 	StatusCode        int
 	Endpoint          string

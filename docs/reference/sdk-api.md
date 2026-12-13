@@ -116,6 +116,7 @@ func (c *Client) CreateAlbum(ctx context.Context, name string, initialNodeIDs ..
 func (c *Client) ListAlbums(ctx context.Context, limit, offset int) ([]Node, int, error)
 func (c *Client) AddAlbumMembers(ctx context.Context, albumID string, nodeIDs []string) error
 func (c *Client) RemoveAlbumMembers(ctx context.Context, albumID string, nodeIDs []string) error
+func (c *Client) DeleteAlbum(ctx context.Context, albumID string) error
 func (c *Client) RenameNode(ctx context.Context, nodeID, newName string) (*Node, error)
 
 func (c *Client) ListTrash(ctx context.Context, opts TrashListOptions) ([]Node, int, error)
@@ -136,6 +137,7 @@ All SDK errors support `errors.As` and scrub sensitive tokens via `Redact(s stri
 | Error Type | Meaning |
 |---|---|
 | `*ConfigError` | Invalid client option, missing cookie, ambiguous region, or invalid local path |
+| `*UnsupportedNodeKindError` | Node kind cannot perform the requested operation (e.g. trashing a `VISUAL_COLLECTION` album or album-deleting a non-album node) |
 | `*AuthenticationError` | HTTP `401 Unauthorized` (never retried) |
 | `*PermissionError` | HTTP `403 Forbidden` |
 | `*RateLimitError` | HTTP `429 Too Many Requests` (carries `RetryAfter time.Duration`) |
