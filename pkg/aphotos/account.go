@@ -1,6 +1,7 @@
 package aphotos
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -178,22 +179,68 @@ func baseQueryParams() url.Values {
 type flexInt64 int64
 
 func (fi *flexInt64) UnmarshalJSON(data []byte) error {
-	s := strings.TrimSpace(string(data))
-	if s == "" || s == "null" {
+	raw := bytes.TrimSpace(data)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		*fi = 0
 		return nil
 	}
-	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
-		s = strings.TrimSpace(strings.Trim(s, `"`))
-		if s == "" {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		raw = bytes.TrimSpace(raw[1 : len(raw)-1])
+		if len(raw) == 0 {
 			*fi = 0
 			return nil
 		}
 	}
-	v, err := strconv.ParseInt(s, 10, 64)
+	if v, ok := parseInt64ASCII(raw); ok {
+		*fi = flexInt64(v)
+		return nil
+	}
+	if !bytes.ContainsAny(raw, ".eE") {
+		_, err := strconv.ParseInt(string(raw), 10, 64)
+		return fmt.Errorf("invalid integer value %q: %w", string(data), err)
+	}
+	f, err := strconv.ParseFloat(string(raw), 64)
 	if err != nil {
 		return fmt.Errorf("invalid integer value %q: %w", string(data), err)
 	}
-	*fi = flexInt64(v)
-	return json.Unmarshal([]byte(strconv.FormatInt(v, 10)), (*int64)(fi))
+	*fi = flexInt64(int64(f))
+	return nil
+}
+
+func parseInt64ASCII(raw []byte) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	i := 0
+	negative := false
+	if raw[0] == '+' || raw[0] == '-' {
+		negative = raw[0] == '-'
+		i = 1
+	}
+	if i == len(raw) {
+		return 0, false
+	}
+	limit := uint64(1)<<63 - 1
+	if negative {
+		limit++
+	}
+	var value uint64
+	for ; i < len(raw); i++ {
+		c := raw[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		digit := uint64(c - '0')
+		if value > (limit-digit)/10 {
+			return 0, false
+		}
+		value = value*10 + digit
+	}
+	if negative {
+		if value == uint64(1)<<63 {
+			return -1 << 63, true
+		}
+		return -int64(value), true
+	}
+	return int64(value), true
 }
