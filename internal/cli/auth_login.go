@@ -75,12 +75,7 @@ func newAuthLoginCmd() *cobra.Command {
 				return r.FailError(meta, err)
 			}
 			cfgPath := config.ResolveConfigPath(app.ConfigFile)
-			cfg, err := config.LoadOrCreate(cfgPath)
-			if err != nil {
-				return r.FailError(meta, err)
-			}
-			cfg.SetProfile(app.Profile, &config.Profile{Region: string(rc.Region), Cookies: stored})
-			if err = config.Save(cfgPath, cfg); err != nil {
+			if err = saveAuthProfile(cfgPath, app.Profile, string(rc.Region), stored); err != nil {
 				return r.FailError(meta, err)
 			}
 			return r.Render(meta, AuthLoginData{Authenticated: true, Profile: app.Profile, Region: rc.Region, Evidence: rc.Evidence, ConfigPath: cfgPath}, nil, func() {

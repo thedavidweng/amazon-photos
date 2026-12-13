@@ -112,63 +112,96 @@ func runDoctorChecks(ctx context.Context, app *AppContext, writeProbe, allowUnco
 	var checks []DoctorCheck
 	cfgPath := config.ResolveConfigPath(app.ConfigFile)
 
+	configCheck, configErr := checkDoctorConfigPermissions(cfgPath)
+	checks = append(checks, configCheck)
+	if configErr != nil {
+		return DoctorReport{Healthy: false, Checks: checks}, configErr
+	}
+
+	credChecks, client, unconfigured, credErr := checkDoctorCredentials(app, allowUnconfigured)
+	checks = append(checks, credChecks...)
+	if credErr != nil {
+		return DoctorReport{Healthy: false, Unconfigured: unconfigured, Checks: checks}, credErr
+	}
+	if unconfigured {
+		return DoctorReport{Healthy: true, Unconfigured: true, Checks: checks}, nil
+	}
+	defer func() { _ = client.Close() }()
+
+	rootCheck, rootID, rootErr := checkDoctorRootAndUsage(ctx, client)
+	checks = append(checks, rootCheck)
+	if rootErr != nil {
+		return DoctorReport{Healthy: false, Checks: checks}, rootErr
+	}
+
+	searchCheck, searchErr := checkDoctorSearchProbe(ctx, client)
+	checks = append(checks, searchCheck)
+	if searchErr != nil {
+		return DoctorReport{Healthy: false, Checks: checks}, searchErr
+	}
+
+	writeCheck, writeErr := checkDoctorWriteProbe(ctx, client, rootID, writeProbe)
+	checks = append(checks, writeCheck)
+	if writeErr != nil {
+		return DoctorReport{Healthy: false, Checks: checks}, writeErr
+	}
+
+	return DoctorReport{Healthy: true, Checks: checks}, nil
+}
+
+func failDoctorCheck(grade int, name string, err error, hint string) DoctorCheck {
+	return DoctorCheck{
+		Grade:   grade,
+		Name:    name,
+		Status:  "fail",
+		OK:      false,
+		Message: aphotos.Redact(err.Error()),
+		Hint:    hint,
+	}
+}
+
+func checkDoctorConfigPermissions(cfgPath string) (DoctorCheck, error) {
 	_, statErr := os.Stat(cfgPath)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			checks = append(checks, DoctorCheck{
+			return DoctorCheck{
 				Grade:   1,
 				Name:    "config_permissions",
 				Status:  "skipped",
 				OK:      true,
 				Message: fmt.Sprintf("config file %s not present (checking env credentials)", cfgPath),
-			})
-		} else {
-			checks = append(checks, DoctorCheck{
-				Grade:   1,
-				Name:    "config_permissions",
-				Status:  "fail",
-				OK:      false,
-				Message: aphotos.Redact(statErr.Error()),
-			})
-			return DoctorReport{Healthy: false, Checks: checks}, &aphotos.ConfigError{Field: "config_file", Message: statErr.Error(), Cause: statErr}
+			}, nil
 		}
-	} else {
-		permOK, msg, hint := config.CheckConfigPermissions(cfgPath)
-		status := "pass"
-		if !permOK {
-			status = "warn"
-		}
-		checks = append(checks, DoctorCheck{
-			Grade:   1,
-			Name:    "config_permissions",
-			Status:  status,
-			OK:      permOK,
-			Message: msg,
-			Hint:    hint,
-		})
+		return failDoctorCheck(1, "config_permissions", statErr, ""), &aphotos.ConfigError{Field: "config_file", Message: statErr.Error(), Cause: statErr}
 	}
+	permOK, msg, hint := config.CheckConfigPermissions(cfgPath)
+	status := "pass"
+	if !permOK {
+		status = "warn"
+	}
+	return DoctorCheck{
+		Grade:   1,
+		Name:    "config_permissions",
+		Status:  status,
+		OK:      permOK,
+		Message: msg,
+		Hint:    hint,
+	}, nil
+}
 
+func checkDoctorCredentials(app *AppContext, allowUnconfigured bool) ([]DoctorCheck, *aphotos.Client, bool, error) {
 	creds, credErr := config.LoadCredentials(app.ConfigFile, app.Profile, app.Region)
 	if credErr != nil {
 		isUnconfigured := strings.Contains(credErr.Error(), "no credentials configured") || strings.Contains(credErr.Error(), "not found")
 		if isUnconfigured && allowUnconfigured {
-			checks = append(checks,
-				DoctorCheck{Grade: 2, Name: "credentials_and_region", Status: "skipped", OK: true, Message: "unconfigured (allowed via --allow-unconfigured)"},
-				DoctorCheck{Grade: 3, Name: "account_root_and_usage", Status: "skipped", OK: true, Message: "skipped (unconfigured)"},
-				DoctorCheck{Grade: 4, Name: "search_read_probe", Status: "skipped", OK: true, Message: "skipped (unconfigured)"},
-				DoctorCheck{Grade: 5, Name: "write_probe", Status: "skipped", OK: true, Message: "skipped (unconfigured)"},
-			)
-			return DoctorReport{Healthy: true, Unconfigured: true, Checks: checks}, nil
+			return []DoctorCheck{
+				{Grade: 2, Name: "credentials_and_region", Status: "skipped", OK: true, Message: "unconfigured (allowed via --allow-unconfigured)"},
+				{Grade: 3, Name: "account_root_and_usage", Status: "skipped", OK: true, Message: "skipped (unconfigured)"},
+				{Grade: 4, Name: "search_read_probe", Status: "skipped", OK: true, Message: "skipped (unconfigured)"},
+				{Grade: 5, Name: "write_probe", Status: "skipped", OK: true, Message: "skipped (unconfigured)"},
+			}, nil, true, nil
 		}
-		checks = append(checks, DoctorCheck{
-			Grade:   2,
-			Name:    "credentials_and_region",
-			Status:  "fail",
-			OK:      false,
-			Message: aphotos.Redact(credErr.Error()),
-			Hint:    "Run 'aphotos auth import <cookie-file> --region <region>' to configure credentials.",
-		})
-		return DoctorReport{Healthy: false, Unconfigured: isUnconfigured, Checks: checks}, mapCredentialInitError(credErr)
+		return []DoctorCheck{failDoctorCheck(2, "credentials_and_region", credErr, "Run 'aphotos auth import <cookie-file> --region <region>' to configure credentials.")}, nil, isUnconfigured, mapCredentialInitError(credErr)
 	}
 
 	app.Region = string(creds.Region)
@@ -182,122 +215,77 @@ func runDoctorChecks(ctx context.Context, app *AppContext, writeProbe, allowUnco
 		Transport:    app.Transport,
 	})
 	if clientErr != nil {
-		checks = append(checks, DoctorCheck{
-			Grade:   2,
-			Name:    "credentials_and_region",
-			Status:  "fail",
-			OK:      false,
-			Message: aphotos.Redact(clientErr.Error()),
-		})
-		return DoctorReport{Healthy: false, Checks: checks}, clientErr
+		return []DoctorCheck{failDoctorCheck(2, "credentials_and_region", clientErr, "")}, nil, false, clientErr
 	}
-	defer func() { _ = client.Close() }()
 
 	rc := client.RegionConfig()
-	checks = append(checks, DoctorCheck{
+	return []DoctorCheck{{
 		Grade:   2,
 		Name:    "credentials_and_region",
 		Status:  "pass",
 		OK:      true,
 		Message: fmt.Sprintf("region %s (%s) resolved with %d required cookies", rc.Region, rc.Evidence, len(rc.RequiredCookies)),
-	})
+	}}, client, false, nil
+}
 
+func checkDoctorRootAndUsage(ctx context.Context, client *aphotos.Client) (DoctorCheck, string, error) {
 	root, rootErr := client.GetRoot(ctx)
 	if rootErr != nil {
-		checks = append(checks, DoctorCheck{
-			Grade:   3,
-			Name:    "account_root_and_usage",
-			Status:  "fail",
-			OK:      false,
-			Message: aphotos.Redact(rootErr.Error()),
-			Hint:    diagnosticHintForError(rootErr),
-		})
-		return DoctorReport{Healthy: false, Checks: checks}, rootErr
+		return failDoctorCheck(3, "account_root_and_usage", rootErr, diagnosticHintForError(rootErr)), "", rootErr
 	}
 	usage, usageErr := client.GetUsage(ctx)
 	if usageErr != nil {
-		checks = append(checks, DoctorCheck{
-			Grade:   3,
-			Name:    "account_root_and_usage",
-			Status:  "fail",
-			OK:      false,
-			Message: aphotos.Redact(usageErr.Error()),
-			Hint:    diagnosticHintForError(usageErr),
-		})
-		return DoctorReport{Healthy: false, Checks: checks}, usageErr
+		return failDoctorCheck(3, "account_root_and_usage", usageErr, diagnosticHintForError(usageErr)), "", usageErr
 	}
-	checks = append(checks, DoctorCheck{
+	return DoctorCheck{
 		Grade:   3,
 		Name:    "account_root_and_usage",
 		Status:  "pass",
 		OK:      true,
 		Message: fmt.Sprintf("root node %s (photos: %d, videos: %d)", root.ID, usage.Photo.Total.Count, usage.Video.Total.Count),
-	})
+	}, root.ID, nil
+}
 
+func checkDoctorSearchProbe(ctx context.Context, client *aphotos.Client) (DoctorCheck, error) {
 	searchPage, searchErr := client.Search(ctx, aphotos.SearchOptions{Limit: 1})
 	if searchErr != nil {
-		checks = append(checks, DoctorCheck{
-			Grade:   4,
-			Name:    "search_read_probe",
-			Status:  "fail",
-			OK:      false,
-			Message: aphotos.Redact(searchErr.Error()),
-			Hint:    diagnosticHintForError(searchErr),
-		})
-		return DoctorReport{Healthy: false, Checks: checks}, searchErr
+		return failDoctorCheck(4, "search_read_probe", searchErr, diagnosticHintForError(searchErr)), searchErr
 	}
-	checks = append(checks, DoctorCheck{
+	return DoctorCheck{
 		Grade:   4,
 		Name:    "search_read_probe",
 		Status:  "pass",
 		OK:      true,
 		Message: fmt.Sprintf("search probe returned totalCount=%d", searchPage.TotalCount),
-	})
+	}, nil
+}
 
+func checkDoctorWriteProbe(ctx context.Context, client *aphotos.Client, rootID string, writeProbe bool) (DoctorCheck, error) {
 	if !writeProbe {
-		checks = append(checks, DoctorCheck{
+		return DoctorCheck{
 			Grade:   5,
 			Name:    "write_probe",
 			Status:  "skipped",
 			OK:      true,
 			Message: "write probe skipped (pass --write-probe --confirm to test remote folder creation and trash)",
-		})
-		return DoctorReport{Healthy: true, Checks: checks}, nil
+		}, nil
 	}
 
 	probeName := fmt.Sprintf(".aphotos-doctor-probe-%d", time.Now().UTC().Unix())
-	created, createErr := client.CreateFolder(ctx, probeName, root.ID)
+	created, createErr := client.CreateFolder(ctx, probeName, rootID)
 	if createErr != nil {
-		checks = append(checks, DoctorCheck{
-			Grade:   5,
-			Name:    "write_probe",
-			Status:  "fail",
-			OK:      false,
-			Message: aphotos.Redact(createErr.Error()),
-			Hint:    diagnosticHintForError(createErr),
-		})
-		return DoctorReport{Healthy: false, Checks: checks}, createErr
+		return failDoctorCheck(5, "write_probe", createErr, diagnosticHintForError(createErr)), createErr
 	}
 	if trashErr := client.MoveToTrash(ctx, []string{created.ID}); trashErr != nil {
-		checks = append(checks, DoctorCheck{
-			Grade:   5,
-			Name:    "write_probe",
-			Status:  "fail",
-			OK:      false,
-			Message: aphotos.Redact(trashErr.Error()),
-			Hint:    diagnosticHintForError(trashErr),
-		})
-		return DoctorReport{Healthy: false, Checks: checks}, trashErr
+		return failDoctorCheck(5, "write_probe", trashErr, diagnosticHintForError(trashErr)), trashErr
 	}
-	checks = append(checks, DoctorCheck{
+	return DoctorCheck{
 		Grade:   5,
 		Name:    "write_probe",
 		Status:  "pass",
 		OK:      true,
 		Message: fmt.Sprintf("created and trashed probe folder %s", created.ID),
-	})
-
-	return DoctorReport{Healthy: true, Checks: checks}, nil
+	}, nil
 }
 
 func diagnosticHintForError(err error) string {
