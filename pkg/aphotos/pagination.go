@@ -96,74 +96,7 @@ func paginateUnbounded(
 	pageLimit int,
 	fetchPage func(ctx context.Context, offset, limit int) (*Page[Node], error),
 ) (*Page[Node], error) {
-	firstPage, err := fetchPage(ctx, startOffset, pageLimit)
-	if err != nil {
-		return nil, err
-	}
-
-	seen := make(map[string]struct{}, len(firstPage.Items))
-	merged := make([]Node, 0, max(len(firstPage.Items), firstPage.TotalCount))
-	dupCount := appendUniqueNodes(&merged, firstPage.Items, seen)
-
-	totalCount := firstPage.TotalCount
-	currentOffset := startOffset + pageLimit
-	hasMore := firstPage.HasMore
-	var warnings []string
-
-	for hasMore {
-		if totalCount > 0 && currentOffset >= totalCount {
-			break
-		}
-		p, pErr := fetchPage(ctx, currentOffset, pageLimit)
-		if pErr != nil {
-			warnings = duplicateWarnings(dupCount)
-			warnings = append(warnings, fmt.Sprintf("pagination interrupted at offset %d: %s", currentOffset, Redact(pErr.Error())))
-			partial := &Page[Node]{
-				Items:        merged,
-				TotalCount:   totalCount,
-				Offset:       startOffset,
-				Limit:        pageLimit,
-				NextOffset:   currentOffset,
-				HasMore:      true,
-				Complete:     false,
-				Warnings:     warnings,
-				Aggregations: firstPage.Aggregations,
-			}
-			return partial, &PartialResultError{
-				Endpoint: endpoint,
-				Message:  fmt.Sprintf("pagination incomplete at offset %d", currentOffset),
-				Warnings: warnings,
-				Cause:    pErr,
-			}
-		}
-
-		if p.TotalCount > totalCount {
-			totalCount = p.TotalCount
-		}
-		if len(p.Items) == 0 {
-			break
-		}
-		pageDuplicates := appendUniqueNodes(&merged, p.Items, seen)
-		dupCount += pageDuplicates
-		if pageDuplicates == len(p.Items) {
-			break
-		}
-		currentOffset += pageLimit
-		hasMore = p.HasMore
-	}
-
-	warnings = duplicateWarnings(dupCount)
-	return completePagination(endpoint, &Page[Node]{
-		Items:        merged,
-		TotalCount:   max(totalCount, len(merged)),
-		Offset:       startOffset,
-		Limit:        pageLimit,
-		NextOffset:   currentOffset,
-		HasMore:      false,
-		Complete:     true,
-		Warnings:     warnings,
-		Aggregations: firstPage.Aggregations,
-	})
+	return paginateNodes(ctx, endpoint, startOffset, pageLimit, 0, fetchPage)
 }
 
 func paginateBounded9999(
@@ -173,20 +106,37 @@ func paginateBounded9999(
 	pageLimit int,
 	fetchPage func(ctx context.Context, offset, limit int) (*Page[Node], error),
 ) (*Page[Node], error) {
-	if startOffset >= MaxNodeOffsetWindow {
+	return paginateNodes(ctx, endpoint, startOffset, pageLimit, MaxNodeOffsetWindow, fetchPage)
+}
+
+// paginateNodes merges deduplicated pages up to maxOffsetWindow (<=0 means unbounded).
+func paginateNodes(
+	ctx context.Context,
+	endpoint string,
+	startOffset int,
+	pageLimit int,
+	maxOffsetWindow int,
+	fetchPage func(ctx context.Context, offset, limit int) (*Page[Node], error),
+) (*Page[Node], error) {
+	bounded := maxOffsetWindow > 0
+	if bounded && startOffset >= maxOffsetWindow {
 		return nil, &InvalidFilterError{
 			Endpoint: endpoint,
-			Message:  fmt.Sprintf("offset %d exceeds maximum node offset window %d", startOffset, MaxNodeOffsetWindow),
+			Message:  fmt.Sprintf("offset %d exceeds maximum node offset window %d", startOffset, maxOffsetWindow),
 		}
 	}
-	firstLimit := min(pageLimit, MaxNodeOffsetWindow-startOffset)
+	firstLimit := pageLimit
+	if bounded {
+		firstLimit = min(pageLimit, maxOffsetWindow-startOffset)
+	}
 	firstPage, err := fetchPage(ctx, startOffset, firstLimit)
 	if err != nil {
 		return nil, err
 	}
 
+	initCap := max(len(firstPage.Items), min(firstPage.TotalCount, MaxNodeOffsetWindow))
 	seen := make(map[string]struct{}, len(firstPage.Items))
-	merged := make([]Node, 0, min(max(len(firstPage.Items), firstPage.TotalCount), MaxNodeOffsetWindow))
+	merged := make([]Node, 0, initCap)
 	dupCount := appendUniqueNodes(&merged, firstPage.Items, seen)
 
 	totalCount := firstPage.TotalCount
@@ -194,12 +144,17 @@ func paginateBounded9999(
 	hasMore := firstPage.HasMore
 	var warnings []string
 
-	for hasMore && currentOffset < MaxNodeOffsetWindow {
-		if totalCount > 0 && currentOffset >= totalCount {
-			hasMore = false
+	for hasMore {
+		if bounded && currentOffset >= maxOffsetWindow {
 			break
 		}
-		stepLimit := min(pageLimit, MaxNodeOffsetWindow-currentOffset)
+		if totalCount > 0 && currentOffset >= totalCount {
+			break
+		}
+		stepLimit := pageLimit
+		if bounded {
+			stepLimit = min(pageLimit, maxOffsetWindow-currentOffset)
+		}
 		p, pErr := fetchPage(ctx, currentOffset, stepLimit)
 		if pErr != nil {
 			warnings = duplicateWarnings(dupCount)
@@ -227,7 +182,6 @@ func paginateBounded9999(
 			totalCount = p.TotalCount
 		}
 		if len(p.Items) == 0 {
-			hasMore = false
 			break
 		}
 		pageDuplicates := appendUniqueNodes(&merged, p.Items, seen)
@@ -241,8 +195,8 @@ func paginateBounded9999(
 
 	warnings = duplicateWarnings(dupCount)
 
-	if totalCount > MaxNodeOffsetWindow || (hasMore && currentOffset >= MaxNodeOffsetWindow) {
-		truncMsg := fmt.Sprintf("result count %d exceeds %s offset+limit window %d; enable TimeWindowSubdivide to avoid truncation", totalCount, endpoint, MaxNodeOffsetWindow)
+	if bounded && (totalCount > maxOffsetWindow || (hasMore && currentOffset >= maxOffsetWindow)) {
+		truncMsg := fmt.Sprintf("result count %d exceeds %s offset+limit window %d; enable TimeWindowSubdivide to avoid truncation", totalCount, endpoint, maxOffsetWindow)
 		warnings = append(warnings, truncMsg)
 		partial := &Page[Node]{
 			Items:                  merged,
