@@ -105,6 +105,7 @@ func newAlbumsCmd() *cobra.Command {
 					if err := client.DeleteAlbum(ctx, id); err != nil {
 						data := AlbumDeleteResult{Operation: "delete", AlbumIDs: deleted}
 						if len(deleted) > 0 {
+							r.Human("Deleted %d album(s) before failure: %s", len(deleted), strings.Join(deleted, ", "))
 							return r.PartialFailure(meta, data, err, nil)
 						}
 						return r.FailError(meta, err)
