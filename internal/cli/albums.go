@@ -1,10 +1,15 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"fmt"
+	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/thedavidweng/amazon-photos/internal/model"
 	"github.com/thedavidweng/amazon-photos/internal/output"
 	"github.com/thedavidweng/amazon-photos/pkg/aphotos"
 )
@@ -83,8 +88,66 @@ func newAlbumsCmd() *cobra.Command {
 		}),
 	}
 
-	albumsCmd.AddCommand(listCmd, createCmd, addCmd, removeCmd, renameCmd)
+	var confirmDelete bool
+	deleteCmd := &cobra.Command{
+		Use:   "delete <album-id...>",
+		Short: "Permanently delete album(s); member photos are not deleted (requires --confirm)",
+		Args:  requireMinArgs("albums delete", 1, "at least one <album-id> is required"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			app := GetAppContext(cmd.Context())
+			if !confirmDelete && !promptConfirmAlbumDelete(cmd, app, len(args)) {
+				r := newRenderer(app, cmd)
+				return r.FailError(metaInput(app, "albums delete"), model.NewCommandError(model.ErrConfirmationRequired, "deleting albums requires --confirm"))
+			}
+			return withClient("albums delete", func(ctx context.Context, cmd *cobra.Command, args []string, app *AppContext, r *output.Renderer, meta output.RuntimeMetaInput, client *aphotos.Client) error {
+				deleted := make([]string, 0, len(args))
+				for _, id := range args {
+					if err := client.DeleteAlbum(ctx, id); err != nil {
+						data := AlbumDeleteResult{Operation: "delete", AlbumIDs: deleted}
+						if len(deleted) > 0 {
+							return r.PartialFailure(meta, data, err, nil)
+						}
+						return r.FailError(meta, err)
+					}
+					deleted = append(deleted, id)
+				}
+				data := AlbumDeleteResult{Operation: "delete", AlbumIDs: deleted}
+				return r.Render(meta, data, nil, func() {
+					r.Human("Deleted %d album(s)", len(deleted))
+				})
+			})(cmd, args)
+		},
+	}
+	deleteCmd.Flags().BoolVar(&confirmDelete, "confirm", false, "confirm permanent album deletion")
+
+	albumsCmd.AddCommand(listCmd, createCmd, addCmd, removeCmd, renameCmd, deleteCmd)
 	return albumsCmd
+}
+
+type AlbumDeleteResult struct {
+	Operation string   `json:"operation"`
+	AlbumIDs  []string `json:"albumIds"`
+}
+
+func promptConfirmAlbumDelete(cmd *cobra.Command, app *AppContext, count int) bool {
+	if app == nil || app.JSON {
+		return false
+	}
+	in := app.PromptIn
+	if in == nil {
+		fi, err := os.Stdin.Stat()
+		if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+			return false
+		}
+		in = os.Stdin
+	}
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Permanently delete %d album(s)? Member photos are kept. [y/N]: ", count)
+	scanner := bufio.NewScanner(in)
+	if !scanner.Scan() {
+		return false
+	}
+	ans := strings.ToLower(strings.TrimSpace(scanner.Text()))
+	return ans == "y" || ans == "yes"
 }
 
 func newAlbumMembersCmd(operation, short, humanFormat string, mutate func(client *aphotos.Client, ctx context.Context, albumID string, nodeIDs []string) error) *cobra.Command {

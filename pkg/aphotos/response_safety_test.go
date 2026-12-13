@@ -54,7 +54,7 @@ func TestMutationsRequireSuccessStatus(t *testing.T) {
 			for _, status := range []int{199, 200, 201, 299, 300, 302, 304} {
 				t.Run(fmt.Sprint(status), func(t *testing.T) {
 					client := newTestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
-						return jsonResponse(req, status, `{"id":"node"}`), nil
+						return jsonResponse(req, status, `{"id":"node","kind":"FILE","status":"TRASH"}`), nil
 					}))
 					err := mutate(client)
 					if status >= 200 && status < 300 {

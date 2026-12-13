@@ -244,6 +244,12 @@ func TestUsageAndDoctorE2E(t *testing.T) {
 			case req.Method == http.MethodPost && req.URL.Path == "/drive/v1/nodes":
 				createdProbe = true
 				return jsonHTTPResponse(201, `{"id":"probe-folder-1","name":".aphotos-doctor-probe","kind":"FOLDER","status":"AVAILABLE"}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == "/drive/v1/nodes/probe-folder-1":
+				status := "AVAILABLE"
+				if trashedProbe {
+					status = "TRASH"
+				}
+				return jsonHTTPResponse(200, `{"id":"probe-folder-1","name":".aphotos-doctor-probe","kind":"FOLDER","status":"`+status+`"}`), nil
 			case req.Method == http.MethodPatch && req.URL.Path == "/drive/v1/trash":
 				trashedProbe = true
 				return jsonHTTPResponse(200, `{}`), nil
@@ -463,11 +469,19 @@ func TestAlbumsFoldersTrashFavoriteHideE2E(t *testing.T) {
 	})
 
 	t.Run("trash list, trash add requires --confirm (exit 6), trash restore", func(t *testing.T) {
+		patched := false
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			switch {
 			case req.Method == http.MethodGet && req.URL.Path == "/drive/v1/trash":
 				return jsonHTTPResponse(200, `{"count":1,"data":[{"id":"tr-1","name":"old.jpg","kind":"FILE","status":"TRASH"}]}`), nil
+			case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/drive/v1/nodes/"):
+				status := "AVAILABLE"
+				if patched {
+					status = "TRASH"
+				}
+				return jsonHTTPResponse(200, `{"id":"node-1","kind":"FILE","status":"`+status+`"}`), nil
 			case req.Method == http.MethodPatch && req.URL.Path == "/drive/v1/trash":
+				patched = true
 				return jsonHTTPResponse(200, `{}`), nil
 			default:
 				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
@@ -504,6 +518,13 @@ func TestAlbumsFoldersTrashFavoriteHideE2E(t *testing.T) {
 			if req.Method == http.MethodPatch && req.URL.Path == "/drive/v1/trash" {
 				interactiveTrashed = true
 				return jsonHTTPResponse(200, `{}`), nil
+			}
+			if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/drive/v1/nodes/") {
+				status := "AVAILABLE"
+				if interactiveTrashed {
+					status = "TRASH"
+				}
+				return jsonHTTPResponse(200, `{"id":"node-1","kind":"FILE","status":"`+status+`"}`), nil
 			}
 			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
 			return nil, nil
@@ -930,4 +951,171 @@ func TestDocumentationAndReleaseContractsSync(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAlbumsDeleteE2E(t *testing.T) {
+	cfgPath := writeTestConfig(t)
+
+	t.Run("albums delete requires --confirm (exit 6)", func(t *testing.T) {
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+			return nil, nil
+		})
+		stdout, _, code, _ := execCLI(t, rt, "--config", cfgPath, "--json", "albums", "delete", "alb-1")
+		if code != 6 {
+			t.Fatalf("expected exit code 6 without --confirm, got %d (%s)", code, stdout)
+		}
+		var env model.Envelope
+		if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.OK || env.Error == nil || env.Error.Code != model.ErrConfirmationRequired {
+			t.Fatalf("expected CONFIRMATION_REQUIRED envelope, got %s", stdout)
+		}
+	})
+
+	t.Run("albums delete happy path deletes two albums", func(t *testing.T) {
+		deleted := map[string]bool{}
+		getCounts := map[string]int{}
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			for _, id := range []string{"alb-1", "alb-2"} {
+				if req.URL.Path == "/drive/v1/nodes/"+id {
+					switch req.Method {
+					case http.MethodGet:
+						getCounts[id]++
+						if getCounts[id] == 1 {
+							return jsonHTTPResponse(200, `{"id":"`+id+`","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+						}
+						return jsonHTTPResponse(404, `{"message":"node not found"}`), nil
+					case http.MethodDelete:
+						deleted[id] = true
+						return jsonHTTPResponse(202, `{}`), nil
+					}
+				}
+			}
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+			return nil, nil
+		})
+
+		stdout, stderr, code, err := execCLI(t, rt, "--config", cfgPath, "--json", "albums", "delete", "--confirm", "alb-1", "alb-2")
+		if err != nil || code != 0 {
+			t.Fatalf("albums delete failed: code=%d err=%v stderr=%s stdout=%s", code, err, stderr, stdout)
+		}
+		var env model.Envelope
+		if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || !env.OK {
+			t.Fatalf("invalid JSON envelope: %v (%s)", uErr, stdout)
+		}
+		if !deleted["alb-1"] || !deleted["alb-2"] {
+			t.Fatalf("expected both albums deleted, got %v", deleted)
+		}
+	})
+
+	t.Run("albums delete partial failure reports PARTIAL_SUCCESS", func(t *testing.T) {
+		alb1Deleted := false
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/drive/v1/nodes/alb-1":
+				if alb1Deleted {
+					return jsonHTTPResponse(404, `{"message":"node not found"}`), nil
+				}
+				return jsonHTTPResponse(200, `{"id":"alb-1","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+			case req.Method == http.MethodDelete && req.URL.Path == "/drive/v1/nodes/alb-1":
+				alb1Deleted = true
+				return jsonHTTPResponse(202, `{}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == "/drive/v1/nodes/alb-2":
+				return jsonHTTPResponse(404, `{"message":"node not found"}`), nil
+			default:
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			}
+		})
+
+		stdout, _, code, _ := execCLI(t, rt, "--config", cfgPath, "--json", "albums", "delete", "--confirm", "alb-1", "alb-2")
+		if code != 5 {
+			t.Fatalf("expected exit code 5 for partial success, got %d (%s)", code, stdout)
+		}
+		var env model.Envelope
+		if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.Error == nil || env.Error.Code != model.ErrPartialSuccess {
+			t.Fatalf("expected PARTIAL_SUCCESS envelope, got %s", stdout)
+		}
+	})
+
+	t.Run("albums delete rejects non-album node with VALIDATION_FAILED", func(t *testing.T) {
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && req.URL.Path == "/drive/v1/nodes/photo-1" {
+				return jsonHTTPResponse(200, `{"id":"photo-1","kind":"FILE","status":"AVAILABLE"}`), nil
+			}
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+			return nil, nil
+		})
+
+		stdout, _, code, _ := execCLI(t, rt, "--config", cfgPath, "--json", "albums", "delete", "--confirm", "photo-1")
+		if code != 1 {
+			t.Fatalf("expected exit code 1 for non-album delete, got %d (%s)", code, stdout)
+		}
+		var env model.Envelope
+		if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.Error == nil || env.Error.Code != model.ErrValidationFailed {
+			t.Fatalf("expected VALIDATION_FAILED envelope, got %s", stdout)
+		}
+	})
+
+	t.Run("interactive albums delete prompt", func(t *testing.T) {
+		var deleteIssued bool
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.Method {
+			case http.MethodGet:
+				if deleteIssued {
+					return jsonHTTPResponse(404, `{"message":"node not found"}`), nil
+				}
+				return jsonHTTPResponse(200, `{"id":"alb-1","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+			case http.MethodDelete:
+				deleteIssued = true
+				return jsonHTTPResponse(202, `{}`), nil
+			}
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+			return nil, nil
+		})
+
+		yesCmd := NewRootCommand(RootOptions{
+			Transport: rt,
+			PromptIn:  strings.NewReader("y\n"),
+		})
+		var yesOut, yesErr bytes.Buffer
+		yesCmd.SetOut(&yesOut)
+		yesCmd.SetErr(&yesErr)
+		yesCmd.SetArgs([]string{"--config", cfgPath, "albums", "delete", "alb-1"})
+		if err := yesCmd.Execute(); err != nil {
+			t.Fatalf("interactive albums delete 'y' failed: %v (stderr=%s)", err, yesErr.String())
+		}
+		if !deleteIssued {
+			t.Fatalf("expected DELETE after interactive confirm")
+		}
+		if !strings.Contains(yesErr.String(), "Permanently delete 1 album(s)?") {
+			t.Errorf("expected prompt on stderr, got %q", yesErr.String())
+		}
+	})
+}
+
+func TestTrashAddRejectsAlbumE2E(t *testing.T) {
+	cfgPath := writeTestConfig(t)
+
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && req.URL.Path == "/drive/v1/nodes/alb-1" {
+			return jsonHTTPResponse(200, `{"id":"alb-1","kind":"VISUAL_COLLECTION","status":"AVAILABLE"}`), nil
+		}
+		if req.Method == http.MethodPatch && req.URL.Path == "/drive/v1/trash" {
+			t.Fatalf("PATCH /trash must not be issued for albums")
+		}
+		t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+		return nil, nil
+	})
+
+	stdout, _, code, _ := execCLI(t, rt, "--config", cfgPath, "--json", "trash", "add", "--confirm", "alb-1")
+	if code != 1 {
+		t.Fatalf("expected exit code 1 for album trash rejection, got %d (%s)", code, stdout)
+	}
+	var env model.Envelope
+	if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.Error == nil || env.Error.Code != model.ErrValidationFailed {
+		t.Fatalf("expected VALIDATION_FAILED envelope, got %s", stdout)
+	}
+	if !strings.Contains(stdout, "albums delete") {
+		t.Fatalf("error should point to albums delete, got %s", stdout)
+	}
 }

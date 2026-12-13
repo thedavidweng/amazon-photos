@@ -134,7 +134,7 @@ Node lists missing required `count`/`data` fields fail with `REMOTE_PROTOCOL_ERR
 | Error Code | Category | Retryable | Exit Code | Trigger / SDK Error Mapping |
 |---|---|---|---|---|
 | *(none — success)* | — | — | `0` | Command succeeded (`ok: true`) |
-| `VALIDATION_FAILED` | `validation` | `false` | `1` | Invalid CLI flags, missing positional arguments, invalid `--timeout` |
+| `VALIDATION_FAILED` | `validation` | `false` | `1` | Invalid CLI flags, missing positional arguments, invalid `--timeout`, `*aphotos.UnsupportedNodeKindError` (e.g. trashing or album-deleting a node of the wrong kind) |
 | `INVALID_FILTER` | `validation` | `false` | `1` | `*aphotos.InvalidFilterError` (HTTP `400` or malformed filter DSL) |
 | `AUTH_REQUIRED` | `auth` | `false` | `2` | No credentials configured for the active profile |
 | `AUTH_FAILED` | `auth` | `false` | `2` | `*aphotos.AuthenticationError` (HTTP `401` expired or invalid session cookies) |
@@ -146,7 +146,7 @@ Node lists missing required `count`/`data` fields fail with `REMOTE_PROTOCOL_ERR
 | `NETWORK_ERROR` | `network` | `true` | `4` | `*aphotos.TransientNetworkError` or `context.DeadlineExceeded` |
 | `RATE_LIMITED` | `network` | `true` | `4` | `*aphotos.RateLimitError` (HTTP `429` Too Many Requests after retry budget exhausted) |
 | `PARTIAL_SUCCESS` | `api` | `false` | `5` | `*aphotos.PartialResultError` or batch transfer with mixed confirmed/unconfirmed/failed items |
-| `CONFIRMATION_REQUIRED` | `safety` | `false` | `6` | Missing `--confirm` on `trash add` or `doctor --write-probe` |
+| `CONFIRMATION_REQUIRED` | `safety` | `false` | `6` | Missing `--confirm` on `trash add`, `albums delete`, or `doctor --write-probe` |
 | `READ_ONLY_VIOLATION` | `safety` | `false` | `6` | Attempted remote mutation when restricted by safety policy |
 | `FILESYSTEM_ERROR` | `filesystem` | `false` | `7` | Local file I/O error (`os.PathError` during upload/download) |
 | `CONFIG_ERROR` | `config` | `false` | `8` | `*aphotos.ConfigError` (missing/ambiguous region, missing required cookie, invalid config file) |
