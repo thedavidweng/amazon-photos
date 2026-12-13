@@ -211,19 +211,20 @@ func Redact(s string) string {
 		return ""
 	}
 	out := s
-	if containsFoldASCII(out, "/cdproxy/templink/") {
+	forceInsensitiveScan := strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a")
+	if forceInsensitiveScan || containsFoldASCII(out, "/cdproxy/templink/") {
 		out = reTemplinkPath.ReplaceAllString(out, "${1}[REDACTED]")
 	}
-	if hasSignedQueryHint(out) {
+	if forceInsensitiveScan || hasSignedQueryHint(out) {
 		out = reSignedQueryParm.ReplaceAllString(out, "${1}[REDACTED]")
 	}
 	if strings.Contains(out, "Atza|") {
 		out = reAtzaToken.ReplaceAllString(out, "[REDACTED]")
 	}
-	if hasCookieKVHint(out) {
+	if forceInsensitiveScan || hasCookieKVHint(out) {
 		out = reCookieKV.ReplaceAllString(out, "${1}=[REDACTED]")
 	}
-	if hasHeaderLineHint(out) {
+	if forceInsensitiveScan || hasHeaderLineHint(out) {
 		out = reHeaderLine.ReplaceAllString(out, "${1}: [REDACTED]")
 	}
 	return out
