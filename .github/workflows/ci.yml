@@ -97,13 +97,13 @@ jobs:
             archive=$(ls dist/aphotos_*_${os_arch}.tar.gz)
             test -s "$archive"
             test -s "${archive}.sbom.json"
-            tar -tzf "$archive" | grep -qx "aphotos"
+            grep -qx "aphotos" < <(tar -tzf "$archive")
           done
           for win_arch in windows_amd64 windows_arm64; do
             zipfile=$(ls dist/aphotos_*_${win_arch}.zip)
             test -s "$zipfile"
             test -s "${zipfile}.sbom.json"
-            unzip -l "$zipfile" | grep -q "aphotos.exe"
+            grep -q "aphotos.exe" < <(unzip -l "$zipfile")
           done
           for pkg_ext in deb rpm apk; do
             test -s "$(ls dist/aphotos_*_linux_amd64.${pkg_ext})"
