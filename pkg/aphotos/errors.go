@@ -210,12 +210,135 @@ func Redact(s string) string {
 	if s == "" {
 		return ""
 	}
-	out := reTemplinkPath.ReplaceAllString(s, "${1}[REDACTED]")
-	out = reSignedQueryParm.ReplaceAllString(out, "${1}[REDACTED]")
-	out = reAtzaToken.ReplaceAllString(out, "[REDACTED]")
-	out = reCookieKV.ReplaceAllString(out, "${1}=[REDACTED]")
-	out = reHeaderLine.ReplaceAllString(out, "${1}: [REDACTED]")
+	out := s
+	forceInsensitiveScan := strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a")
+	if forceInsensitiveScan || containsFoldASCII(out, "/cdproxy/templink/") {
+		out = reTemplinkPath.ReplaceAllString(out, "${1}[REDACTED]")
+	}
+	if forceInsensitiveScan || hasSignedQueryHint(out) {
+		out = reSignedQueryParm.ReplaceAllString(out, "${1}[REDACTED]")
+	}
+	if strings.Contains(out, "Atza|") {
+		out = reAtzaToken.ReplaceAllString(out, "[REDACTED]")
+	}
+	if forceInsensitiveScan || hasCookieKVHint(out) {
+		out = reCookieKV.ReplaceAllString(out, "${1}=[REDACTED]")
+	}
+	if forceInsensitiveScan || hasHeaderLineHint(out) {
+		out = reHeaderLine.ReplaceAllString(out, "${1}: [REDACTED]")
+	}
 	return out
+}
+
+func hasSignedQueryHint(s string) bool {
+	if strings.IndexByte(s, '?') < 0 && strings.IndexByte(s, '&') < 0 {
+		return false
+	}
+	return containsFoldASCII(s, "x-amz-") ||
+		containsFoldASCII(s, "awsaccesskeyid") ||
+		containsFoldASCII(s, "signature") ||
+		containsFoldASCII(s, "sig") ||
+		containsFoldASCII(s, "token") ||
+		containsFoldASCII(s, "session")
+}
+
+func hasCookieKVHint(s string) bool {
+	if strings.IndexByte(s, '=') < 0 {
+		return false
+	}
+	return containsFoldASCII(s, "session") ||
+		containsFoldASCII(s, "ubid") ||
+		containsFoldASCII(s, "at-") ||
+		containsFoldASCII(s, "at_") ||
+		containsFoldASCII(s, "x-amz-cf-id")
+}
+
+func hasHeaderLineHint(s string) bool {
+	if strings.IndexByte(s, ':') < 0 {
+		return false
+	}
+	return containsFoldASCII(s, "x-amzn-sessionid") ||
+		containsFoldASCII(s, "cookie") ||
+		containsFoldASCII(s, "authorization")
+}
+
+func containsFoldASCII(s, substr string) bool {
+	if substr == "" {
+		return true
+	}
+	if len(substr) > len(s) {
+		return false
+	}
+	anchor := 0
+	anchorScore := 99
+	for i := 0; i < len(substr); i++ {
+		if score := asciiSearchScore(substr[i]); score < anchorScore {
+			anchor = i
+			anchorScore = score
+		}
+	}
+	first := asciiLower(substr[anchor])
+	upper := first
+	if first >= 'a' && first <= 'z' {
+		upper = first - ('a' - 'A')
+	}
+	for offset := 0; offset < len(s); {
+		lower := strings.IndexByte(s[offset:], first)
+		other := -1
+		if upper != first {
+			other = strings.IndexByte(s[offset:], upper)
+		}
+		idx := lower
+		if idx < 0 || (other >= 0 && other < idx) {
+			idx = other
+		}
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		start := pos - anchor
+		if start >= 0 && start+len(substr) <= len(s) {
+			matched := true
+			for j := 0; j < len(substr); j++ {
+				if asciiLower(s[start+j]) != asciiLower(substr[j]) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		offset = pos + 1
+	}
+	return false
+}
+
+func asciiSearchScore(c byte) int {
+	c = asciiLower(c)
+	if c == '/' || c == '|' {
+		return 0
+	}
+	if c < 'a' || c > 'z' {
+		return 3
+	}
+	switch c {
+	case 'z', 'x', 'k', 'j', 'q', 'v':
+		return 1
+	case 'b', 'y', 'p', 'f', 'w', 'm':
+		return 2
+	case 'c', 'u', 'd', 'g', 'h', 'l':
+		return 3
+	default:
+		return 4
+	}
+}
+
+func asciiLower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
 }
 
 func extractRequestID(h http.Header) string {

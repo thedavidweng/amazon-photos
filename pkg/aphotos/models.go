@@ -2,8 +2,6 @@ package aphotos
 
 import (
 	"encoding/json"
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -102,8 +100,8 @@ func (vp *VideoProperties) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	bitrate, err := parseFlexInt64(aux.Bitrate)
-	if err != nil {
+	var bitrate flexInt64
+	if err := bitrate.UnmarshalJSON(aux.Bitrate); err != nil {
 		return err
 	}
 	vp.Width = aux.Width
@@ -112,30 +110,8 @@ func (vp *VideoProperties) UnmarshalJSON(data []byte) error {
 	vp.VideoCodec = aux.VideoCodec
 	vp.AudioCodec = aux.AudioCodec
 	vp.FrameRate = aux.FrameRate
-	vp.Bitrate = bitrate
+	vp.Bitrate = int64(bitrate)
 	return nil
-}
-
-// parseFlexInt64 accepts an integer, a quoted integer or an integral float. A
-// fractional value is truncated because the field is a rate, not a measurement
-// that callers compare for identity.
-func parseFlexInt64(raw json.RawMessage) (int64, error) {
-	if len(raw) == 0 {
-		return 0, nil
-	}
-	s := strings.TrimSpace(string(raw))
-	if s == "null" || s == `""` {
-		return 0, nil
-	}
-	s = strings.Trim(s, `"`)
-	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return v, nil
-	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid number %q: %w", string(raw), err)
-	}
-	return int64(f), nil
 }
 
 func (n *Node) UnmarshalJSON(data []byte) error {
@@ -239,12 +215,14 @@ func (ip *ImageProperties) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+var optionalUTCTimeLayouts = []string{time.RFC3339Nano, "2006-01-02T15:04:05.000Z0700", "2006-01-02T15:04:05"}
+
 func parseOptionalUTCTime(raw string) time.Time {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return time.Time{}
 	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000Z0700", "2006-01-02T15:04:05"} {
+	for _, layout := range optionalUTCTimeLayouts {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t.UTC()
 		}
