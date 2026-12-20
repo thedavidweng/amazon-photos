@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -578,17 +579,20 @@ func TestPagination_MultiPageDeduplicationAndNoDuplicateOffsetZero(t *testing.T)
 	})
 
 	t.Run("QueryAllNodes surfaces 9999 offset boundary with PartialResultError and TruncatedByOffsetLimit when not subdividing", func(t *testing.T) {
+		var mu sync.Mutex
 		var requestedOffsets []int
 		var requestedLimits []int
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			q := req.URL.Query()
 			off, _ := strconv.Atoi(q.Get("offset"))
 			lim, _ := strconv.Atoi(q.Get("limit"))
-			if off+lim > aphotos.MaxNodeOffsetWindow {
-				t.Fatalf("request exceeded 9999 window: offset=%d limit=%d (sum=%d)", off, lim, off+lim)
-			}
+			mu.Lock()
 			requestedOffsets = append(requestedOffsets, off)
 			requestedLimits = append(requestedLimits, lim)
+			mu.Unlock()
+			if off+lim > aphotos.MaxNodeOffsetWindow {
+				t.Errorf("request exceeded 9999 window: offset=%d limit=%d (sum=%d)", off, lim, off+lim)
+			}
 
 			items := make([]string, 0, lim)
 			for i := range lim {
@@ -623,9 +627,14 @@ func TestPagination_MultiPageDeduplicationAndNoDuplicateOffsetZero(t *testing.T)
 		if len(page.Items) != aphotos.MaxNodeOffsetWindow {
 			t.Errorf("len(page.Items) = %d, want %d", len(page.Items), aphotos.MaxNodeOffsetWindow)
 		}
-		lastIdx := len(requestedOffsets) - 1
-		if requestedOffsets[lastIdx] != 9800 || requestedLimits[lastIdx] != 199 {
-			t.Errorf("last page request = (offset=%d, limit=%d), want (9800, 199)", requestedOffsets[lastIdx], requestedLimits[lastIdx])
+		clamped := false
+		for i := range requestedOffsets {
+			if requestedOffsets[i] == 9800 && requestedLimits[i] == 199 {
+				clamped = true
+			}
+		}
+		if !clamped {
+			t.Errorf("no clamped page request (offset=9800, limit=199) in %v/%v", requestedOffsets, requestedLimits)
 		}
 	})
 

@@ -88,7 +88,7 @@ func (c *Client) SearchAll(ctx context.Context, opts SearchOptions) (*Page[Node]
 	if err != nil {
 		return nil, err
 	}
-	return paginateUnbounded(ctx, "/search", offset, limit, func(ctx context.Context, pageOffset, pageLimit int) (*Page[Node], error) {
+	return paginateUnbounded(withPaginationConcurrency(ctx, cap(c.metaSem)), "/search", offset, limit, func(ctx context.Context, pageOffset, pageLimit int) (*Page[Node], error) {
 		reqOpts := opts
 		reqOpts.Offset = pageOffset
 		reqOpts.Limit = pageLimit
@@ -103,7 +103,7 @@ func (c *Client) SearchIter(ctx context.Context, opts SearchOptions) iter.Seq2[N
 			yield(Node{}, err)
 			return
 		}
-		var seen map[string]struct{}
+		var state *mergeState
 		currentOffset := offset
 		for {
 			reqOpts := opts
@@ -117,17 +117,13 @@ func (c *Client) SearchIter(ctx context.Context, opts SearchOptions) iter.Seq2[N
 			if len(p.Items) == 0 {
 				return
 			}
-			if seen == nil {
-				seen = make(map[string]struct{}, max(len(p.Items), min(p.TotalCount, MaxNodeOffsetWindow)))
+			if state == nil {
+				state = newMergeState(max(len(p.Items), min(p.TotalCount, MaxNodeOffsetWindow)))
 			}
 			newCount := 0
 			for i := range p.Items {
-				id := p.Items[i].ID
-				if id != "" {
-					if _, exists := seen[id]; exists {
-						continue
-					}
-					seen[id] = struct{}{}
+				if !state.add(p.Items[i].ID) {
+					continue
 				}
 				newCount++
 				if !yield(p.Items[i], nil) {
@@ -187,7 +183,7 @@ func (c *Client) QueryAllNodes(ctx context.Context, opts NodeQueryOptions) (*Pag
 
 	if opts.TimeWindowSubdivide {
 		return subdivideByTimeWindows(
-			ctx,
+			withPaginationConcurrency(ctx, cap(c.metaSem)),
 			"/nodes",
 			filterExpr,
 			strings.TrimSpace(opts.TimeWindowField),
@@ -205,7 +201,7 @@ func (c *Client) QueryAllNodes(ctx context.Context, opts NodeQueryOptions) (*Pag
 		)
 	}
 
-	return paginateBounded9999(ctx, "/nodes", offset, limit, func(ctx context.Context, pageOffset, pageLimit int) (*Page[Node], error) {
+	return paginateBounded9999(withPaginationConcurrency(ctx, cap(c.metaSem)), "/nodes", offset, limit, func(ctx context.Context, pageOffset, pageLimit int) (*Page[Node], error) {
 		return c.QueryNodes(ctx, NodeQueryOptions{
 			Filters: filterExpr,
 			Offset:  pageOffset,
@@ -262,7 +258,7 @@ func (c *Client) ListAllChildren(ctx context.Context, parentID string, opts Chil
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("/nodes/%s/children", url.PathEscape(cleanParentID))
-	return paginateUnbounded(ctx, endpoint, offset, limit, func(ctx context.Context, pageOffset, pageLimit int) (*Page[Node], error) {
+	return paginateUnbounded(withPaginationConcurrency(ctx, cap(c.metaSem)), endpoint, offset, limit, func(ctx context.Context, pageOffset, pageLimit int) (*Page[Node], error) {
 		reqOpts := opts
 		reqOpts.Offset = pageOffset
 		reqOpts.Limit = pageLimit
