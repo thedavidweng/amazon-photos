@@ -128,6 +128,8 @@ func (c *Client) SetFavorite(ctx context.Context, nodeIDs []string, favorite boo
 func (c *Client) SetHidden(ctx context.Context, nodeIDs []string, hidden bool) ([]Node, error)
 ```
 
+`MoveToTrash` validates all node kinds with bounded parallel reads, applies `PATCH /trash` in serial input-order batches of at most 50 IDs, and verifies each mutated batch's post-state with bounded parallel reads. `SetFavorite` and `SetHidden` patch independent nodes concurrently up to `Options.MaxMetadataConcurrency`; successful nodes are returned in input order. When some settings patches succeed and others fail, the error is `*PartialResultError` wrapping the lowest-input-index failure; when none succeed, the typed failure is returned directly.
+
 ---
 
 ## Typed Error Model
