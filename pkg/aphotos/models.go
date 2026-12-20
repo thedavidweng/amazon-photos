@@ -115,43 +115,11 @@ func (vp *VideoProperties) UnmarshalJSON(data []byte) error {
 }
 
 func (n *Node) UnmarshalJSON(data []byte) error {
-	type rawNode struct {
-		ID                string              `json:"id"`
-		Name              string              `json:"name"`
-		Kind              NodeKind            `json:"kind"`
-		Status            NodeStatus          `json:"status"`
-		OwnerID           string              `json:"ownerId"`
-		IsRoot            bool                `json:"isRoot"`
-		Parents           []string            `json:"parents"`
-		ParentMap         map[string][]string `json:"parentMap,omitempty"`
-		CreatedDate       string              `json:"createdDate"`
-		ModifiedDate      string              `json:"modifiedDate"`
-		ContentProperties *ContentProperties  `json:"contentProperties,omitempty"`
-		Settings          *NodeSettings       `json:"settings,omitempty"`
-		Info              *struct {
-			NodeID string `json:"nodeId"`
-		} `json:"info,omitempty"`
-	}
-	var aux rawNode
-	if err := json.Unmarshal(data, &aux); err != nil {
+	decoded, err := decodeNodeValue(data, true, nil)
+	if err != nil {
 		return err
 	}
-	n.ID = aux.ID
-	if n.ID == "" && aux.Info != nil {
-		n.ID = aux.Info.NodeID
-	}
-	n.Name = aux.Name
-	n.Kind = aux.Kind
-	n.Status = aux.Status
-	n.OwnerID = aux.OwnerID
-	n.IsRoot = aux.IsRoot
-	n.Parents = aux.Parents
-	n.ParentMap = aux.ParentMap
-	n.CreatedDate = parseOptionalUTCTime(aux.CreatedDate)
-	n.ModifiedDate = parseOptionalUTCTime(aux.ModifiedDate)
-	n.ContentProperties = aux.ContentProperties
-	n.Settings = aux.Settings
-	n.Raw = append(json.RawMessage(nil), data...)
+	*n = decoded
 	return nil
 }
 
@@ -222,10 +190,136 @@ func parseOptionalUTCTime(raw string) time.Time {
 	if s == "" {
 		return time.Time{}
 	}
+	if t, ok := parseRFC3339Fast(s); ok {
+		return t
+	}
 	for _, layout := range optionalUTCTimeLayouts {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t.UTC()
 		}
 	}
 	return time.Time{}
+}
+
+func parseRFC3339Fast(s string) (time.Time, bool) {
+	if len(s) < len("2006-01-02T15:04:05Z") || len(s) > len("2006-01-02T15:04:05.999999999Z07:00") {
+		return time.Time{}, false
+	}
+	digit := func(i int) (int, bool) {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		return int(s[i] - '0'), true
+	}
+	two := func(i int) (int, bool) {
+		a, ok := digit(i)
+		if !ok {
+			return 0, false
+		}
+		b, ok := digit(i + 1)
+		return a*10 + b, ok
+	}
+	four := func(i int) (int, bool) {
+		a, ok := two(i)
+		if !ok {
+			return 0, false
+		}
+		b, ok := two(i + 2)
+		return a*100 + b, ok
+	}
+	if s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' {
+		return time.Time{}, false
+	}
+	year, ok := four(0)
+	if !ok {
+		return time.Time{}, false
+	}
+	month, ok := two(5)
+	if !ok {
+		return time.Time{}, false
+	}
+	day, ok := two(8)
+	if !ok {
+		return time.Time{}, false
+	}
+	hour, ok := two(11)
+	if !ok {
+		return time.Time{}, false
+	}
+	minute, ok := two(14)
+	if !ok {
+		return time.Time{}, false
+	}
+	second, ok := two(17)
+	if !ok || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}, false
+	}
+	daysInMonth := [...]int{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}[month]
+	if month == 2 && (year%400 == 0 || (year%4 == 0 && year%100 != 0)) {
+		daysInMonth = 29
+	}
+	if day > daysInMonth {
+		return time.Time{}, false
+	}
+	pos := 19
+	nsec := 0
+	if pos < len(s) && s[pos] == '.' {
+		pos++
+		start := pos
+		value := 0
+		for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+			if pos-start < 9 {
+				value = value*10 + int(s[pos]-'0')
+			}
+			pos++
+		}
+		if pos == start {
+			return time.Time{}, false
+		}
+		for digits := min(pos-start, 9); digits < 9; digits++ {
+			value *= 10
+		}
+		nsec = value
+	}
+	if pos >= len(s) {
+		return time.Time{}, false
+	}
+	offset := 0
+	switch s[pos] {
+	case 'Z':
+		pos++
+	case '+', '-':
+		sign := 1
+		if s[pos] == '-' {
+			sign = -1
+		}
+		pos++
+		if len(s)-pos != 5 && len(s)-pos != 6 {
+			return time.Time{}, false
+		}
+		zh, ok := two(pos)
+		if !ok {
+			return time.Time{}, false
+		}
+		pos += 2
+		if pos < len(s) && s[pos] == ':' {
+			pos++
+		}
+		zm, ok := two(pos)
+		if !ok || zh > 23 || zm > 59 {
+			return time.Time{}, false
+		}
+		pos += 2
+		offset = sign * (zh*3600 + zm*60)
+	default:
+		return time.Time{}, false
+	}
+	if pos != len(s) {
+		return time.Time{}, false
+	}
+	t := time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC)
+	if offset != 0 {
+		t = t.Add(-time.Duration(offset) * time.Second)
+	}
+	return t.UTC(), true
 }

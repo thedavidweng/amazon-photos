@@ -31,6 +31,12 @@ Read-only requests (`GET /nodes`, `GET /search`, `GET /account/usage`, `GET /tra
 
 Non-idempotent mutations (`POST`, `PATCH`) are never blindly retried by the transport layer when commit state is uncertain, preventing silent duplicate uploads.
 
+## Wire Runtime and Node Decoding
+
+The SDK wire runtime is split by responsibility: `client.go` owns construction and lifecycle, `transport.go` owns semaphore-bound HTTP and JSON response handling, and `retry_policy.go` owns retry classification, backoff, and `Retry-After` parsing. `GetRoot` additionally deduplicates concurrent in-flight calls with a zero-argument singleflight; it is not a cache, so later calls always revalidate and errors are never retained.
+
+Node list pages are decoded through `nodejson.go`. The decoder scans the top-level envelope once, preserves each node's exact raw JSON object, and decodes schema fields with typed helpers. Pages large enough to benefit from parallelism are decoded across at most `min(4, GOMAXPROCS)` workers while preserving result order. The schema decoder keeps Amazon's wire quirks intact: flexible integer forms, floating-point video bitrates, multiple timestamp layouts, `info.nodeId` fallback IDs, unknown fields in `Node.Raw`, and the existing `readNodesJSON` validation.
+
 ## Thread-Safe CLI Output
 
 `internal/output.Renderer` serializes all writes to `stdout` and `stderr` with an internal mutex. During concurrent batch uploads and downloads:

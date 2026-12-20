@@ -120,6 +120,30 @@ func (u *Usage) UnmarshalJSON(data []byte) error {
 }
 
 func (c *Client) GetRoot(ctx context.Context) (*Node, error) {
+	c.rootFlightMu.Lock()
+	if flight := c.rootFlight; flight != nil {
+		c.rootFlightMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.root, flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	flight := &rootNodeFlight{done: make(chan struct{})}
+	c.rootFlight = flight
+	c.rootFlightMu.Unlock()
+
+	flight.root, flight.err = c.fetchRoot(ctx)
+
+	c.rootFlightMu.Lock()
+	c.rootFlight = nil
+	close(flight.done)
+	c.rootFlightMu.Unlock()
+	return flight.root, flight.err
+}
+
+func (c *Client) fetchRoot(ctx context.Context) (*Node, error) {
 	params := baseQueryParams()
 	params.Set("filters", "isRoot:true")
 
