@@ -24,64 +24,92 @@ func (resp *nodesListResponse) UnmarshalJSON(data []byte) error {
 }
 
 func decodeNodesListResponse(data []byte, resp *nodesListResponse) error {
-	s := jsonScanner{data: data}
-	s.skipWhitespace()
-	if s.consumeNull() {
-		if s.remaining() != 0 {
-			return errors.New("unexpected trailing JSON data")
+	return decodeNodesListResponseMode(data, resp, true)
+}
+
+func decodeNodesListResponseMode(data []byte, resp *nodesListResponse, hybrid bool) error {
+	d := jsontext.NewDecoder(bytes.NewReader(data), nodeJSONOptions...)
+	if d.PeekKind() == jsontext.KindNull {
+		if _, err := d.ReadToken(); err != nil {
+			return err
 		}
-		return nil
+		return finishJSONDecode(d)
 	}
-	if err := s.beginObject(); err != nil {
+	tok, err := d.ReadToken()
+	if err != nil {
 		return err
+	}
+	if tok.Kind() != jsontext.KindBeginObject {
+		return fmt.Errorf("expected object, got %s", tok.Kind())
 	}
 
 	var count *int
 	var decodedNodes []Node
 	dataSeen := false
 	var aggregations json.RawMessage
-	for {
-		key, ok, err := s.nextObjectKey()
+	for d.PeekKind() != jsontext.KindEndObject {
+		keyToken, err := d.ReadToken()
 		if err != nil {
 			return err
 		}
-		if !ok {
-			break
+		if keyToken.Kind() != jsontext.KindString {
+			return fmt.Errorf("expected object name, got %s", keyToken.Kind())
 		}
-		switch string(key) {
+		switch keyToken.String() {
 		case "count":
-			if s.consumeNull() {
+			v, isNull, err := readOptionalInt(d)
+			if err != nil {
+				return err
+			}
+			if isNull {
 				count = nil
 			} else {
-				v, err := s.readInt()
-				if err != nil {
-					return err
-				}
 				count = &v
 			}
 		case "data":
-			if s.consumeNull() {
+			if d.PeekKind() == jsontext.KindNull {
+				if _, err := d.ReadToken(); err != nil {
+					return err
+				}
 				dataSeen = false
 				decodedNodes = nil
 			} else {
-				decodedNodes, err = s.readNodeArray()
+				if hybrid {
+					nodes, done, hybridErr := readNodeArrayHybrid(d, data)
+					if hybridErr != nil {
+						return hybridErr
+					}
+					if done {
+						resp.Count = count
+						resp.Aggregations = aggregations
+						resp.Data = nodes
+						return nil
+					}
+					return decodeNodesListResponseMode(data, resp, false)
+				}
+				decodedNodes, err = readNodeArrayTokens(d, data)
+				if err != nil {
+					return err
+				}
 				dataSeen = true
 			}
 		case "aggregations":
-			var raw []byte
-			raw, err = s.readRawValue()
-			if err == nil {
-				aggregations = json.RawMessage(bytes.Clone(raw))
+			v, err := d.ReadValue()
+			if err != nil {
+				return err
 			}
+			aggregations = v.Clone()
 		default:
-			err = s.skipValue()
-		}
-		if err != nil {
-			return err
+			if err := d.SkipValue(); err != nil {
+				return err
+			}
 		}
 	}
-	if s.remaining() != 0 {
-		return errors.New("unexpected trailing JSON data")
+	if _, err := d.ReadToken(); err != nil {
+		return err
+	}
+	if err := finishJSONDecode(d); err != nil {
+		return err
 	}
 
 	resp.Count = count
@@ -133,6 +161,10 @@ func (s *jsonScanner) skipWhitespace() {
 }
 
 func (s *jsonScanner) consume(c byte) bool {
+	if s.pos < len(s.data) && s.data[s.pos] == c {
+		s.pos++
+		return true
+	}
 	s.skipWhitespace()
 	if s.pos < len(s.data) && s.data[s.pos] == c {
 		s.pos++
@@ -149,7 +181,7 @@ func (s *jsonScanner) expect(c byte) error {
 }
 
 func (s *jsonScanner) consumeNull() bool {
-	if len(s.data)-s.pos >= 4 && string(s.data[s.pos:s.pos+4]) == "null" {
+	if len(s.data)-s.pos >= 4 && s.data[s.pos] == 'n' && s.data[s.pos+1] == 'u' && s.data[s.pos+2] == 'l' && s.data[s.pos+3] == 'l' {
 		s.pos += 4
 		return true
 	}
@@ -189,19 +221,40 @@ func (s *jsonScanner) readRawString() ([]byte, error) {
 	}
 	s.pos++
 	start := s.pos
-	for s.pos < len(s.data) {
-		switch s.data[s.pos] {
-		case '\\':
-			s.pos += 2
-		case '"':
-			raw := s.data[start:s.pos]
-			s.pos++
-			return raw, nil
-		default:
-			s.pos++
+	fastEnd := min(start+24, len(s.data))
+	escaped := false
+	for i := start; i < fastEnd; i++ {
+		c := s.data[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			s.pos = i + 1
+			return s.data[start:i], nil
 		}
 	}
-	return nil, fmt.Errorf("unterminated string at offset %d", start)
+	search := fastEnd
+	for {
+		quote := bytes.IndexByte(s.data[search:], '"')
+		if quote < 0 {
+			return nil, fmt.Errorf("unterminated string at offset %d", start)
+		}
+		end := search + quote
+		backslashes := 0
+		for i := end - 1; i >= start && s.data[i] == '\\'; i-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			s.pos = end + 1
+			return s.data[start:end], nil
+		}
+		search = end + 1
+	}
 }
 
 func (s *jsonScanner) readString() (string, error) {
@@ -245,11 +298,11 @@ func (s *jsonScanner) readBool() (bool, error) {
 	if s.consumeNull() {
 		return false, nil
 	}
-	if len(s.data)-s.pos >= 4 && string(s.data[s.pos:s.pos+4]) == "true" {
+	if len(s.data)-s.pos >= 4 && s.data[s.pos] == 't' && s.data[s.pos+1] == 'r' && s.data[s.pos+2] == 'u' && s.data[s.pos+3] == 'e' {
 		s.pos += 4
 		return true, nil
 	}
-	if len(s.data)-s.pos >= 5 && string(s.data[s.pos:s.pos+5]) == "false" {
+	if len(s.data)-s.pos >= 5 && s.data[s.pos] == 'f' && s.data[s.pos+1] == 'a' && s.data[s.pos+2] == 'l' && s.data[s.pos+3] == 's' && s.data[s.pos+4] == 'e' {
 		s.pos += 5
 		return false, nil
 	}
@@ -388,7 +441,7 @@ func (s *jsonScanner) readNodeArray() ([]Node, error) {
 		})
 	}
 
-	const batchSize = 16
+	const batchSize = 8
 	batch := make([]jsontext.Value, 0, batchSize)
 	total := 0
 	var scanErr error
@@ -443,10 +496,127 @@ func (s *jsonScanner) readNodeArray() ([]Node, error) {
 	return nodes, nil
 }
 
+func readNodeArrayHybrid(d *jsontext.Decoder, data []byte) ([]Node, bool, error) {
+	tok, err := d.ReadToken()
+	if err != nil {
+		return nil, false, err
+	}
+	if tok.Kind() != jsontext.KindBeginArray {
+		return nil, false, fmt.Errorf("nodes data: expected array, got %s", tok.Kind())
+	}
+	start := int(d.InputOffset()) - 1
+	if start < 0 || start >= len(data) || data[start] != '[' {
+		return nil, false, errors.New("nodes data array offset outside response")
+	}
+	s := &jsonScanner{data: data, pos: start}
+	nodes, err := s.readNodeArray()
+	if err != nil {
+		return nil, false, err
+	}
+	s.skipWhitespace()
+	if s.pos >= len(data) || data[s.pos] != '}' {
+		return nil, false, nil
+	}
+	s.pos++
+	if s.remaining() != 0 {
+		return nil, false, errors.New("unexpected trailing JSON data")
+	}
+	return nodes, true, nil
+}
+
+func readNodeArrayTokens(d *jsontext.Decoder, data []byte) ([]Node, error) {
+	tok, err := d.ReadToken()
+	if err != nil {
+		return nil, err
+	}
+	if tok.Kind() != jsontext.KindBeginArray {
+		return nil, fmt.Errorf("nodes data: expected array, got %s", tok.Kind())
+	}
+	workers := min(4, runtime.GOMAXPROCS(0))
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan nodeBatchJob, workers)
+	results := make(map[int]nodeBatchResult)
+	var resultsMu sync.Mutex
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			intern := newStringInterner()
+			for job := range jobs {
+				decoded := make([]Node, len(job.values))
+				var decodeErr error
+				for i, value := range job.values {
+					decoded[i], decodeErr = decodeNodeValue(value, false, intern)
+					if decodeErr != nil {
+						break
+					}
+				}
+				resultsMu.Lock()
+				results[job.start] = nodeBatchResult{nodes: decoded, err: decodeErr}
+				resultsMu.Unlock()
+			}
+		})
+	}
+
+	const batchSize = 8
+	batch := make([]jsontext.Value, 0, batchSize)
+	total := 0
+	var scanErr error
+	for d.PeekKind() != jsontext.KindEndArray {
+		value, err := d.ReadValue()
+		if err != nil {
+			scanErr = err
+			break
+		}
+		end := d.InputOffset()
+		start := end - int64(len(value))
+		if start < 0 || end > int64(len(data)) {
+			scanErr = errors.New("node value offset outside response")
+			break
+		}
+		batch = append(batch, jsontext.Value(data[start:end]))
+		total++
+		if len(batch) == batchSize {
+			jobs <- nodeBatchJob{start: total - len(batch), values: batch}
+			batch = make([]jsontext.Value, 0, batchSize)
+		}
+	}
+	if scanErr == nil {
+		if _, err := d.ReadToken(); err != nil {
+			scanErr = err
+		}
+	}
+	if len(batch) > 0 {
+		jobs <- nodeBatchJob{start: total - len(batch), values: batch}
+	}
+	close(jobs)
+	wg.Wait()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+
+	nodes := make([]Node, 0, total)
+	for start := 0; start < total; {
+		resultsMu.Lock()
+		result, ok := results[start]
+		resultsMu.Unlock()
+		if !ok {
+			return nil, errors.New("missing decoded node batch")
+		}
+		if result.err != nil {
+			return nil, result.err
+		}
+		nodes = append(nodes, result.nodes...)
+		start += len(result.nodes)
+	}
+	return nodes, nil
+}
+
 type stringInterner struct {
-	values [16]string
-	next   int
-	count  int
+	values [16][2]string
+	used   [16][2]bool
+	next   [16]int
 }
 
 func newStringInterner() *stringInterner {
@@ -457,29 +627,27 @@ func (in *stringInterner) intern(raw []byte) (string, error) {
 	if len(raw) == 0 {
 		return "", nil
 	}
-	if in == nil || len(raw) > 64 {
+	if in == nil || len(raw) > 64 || bytes.ContainsRune(raw, '\\') {
 		return decodeJSONString(raw)
 	}
-	for i := 0; i < in.count; i++ {
-		if in.values[i] == string(raw) {
-			v := in.values[i]
-			if i > 0 {
-				in.values[i], in.values[0] = in.values[0], v
-			}
-			return v, nil
+	slot := (len(raw)*31 + int(raw[0])) & 15
+	for way := 0; way < 2; way++ {
+		if in.used[slot][way] && in.values[slot][way] == string(raw) {
+			return in.values[slot][way], nil
 		}
 	}
-	decoded, err := decodeJSONString(raw)
-	if err != nil {
-		return "", err
+	decoded := string(raw)
+	if !utf8.Valid(raw) {
+		var err error
+		decoded, err = decodeJSONString(raw)
+		if err != nil {
+			return "", err
+		}
 	}
-	if in.count < len(in.values) {
-		in.values[in.count] = decoded
-		in.count++
-	} else {
-		in.values[in.next] = decoded
-		in.next = (in.next + 1) % len(in.values)
-	}
+	way := in.next[slot]
+	in.values[slot][way] = decoded
+	in.used[slot][way] = true
+	in.next[slot] = (way + 1) % 2
 	return decoded, nil
 }
 
@@ -564,6 +732,35 @@ func (s *jsonScanner) skipValue() error {
 		}
 		return nil
 	}
+}
+
+func readOptionalInt(d *jsontext.Decoder) (value int, isNull bool, err error) {
+	tok, err := d.ReadToken()
+	if err != nil {
+		return 0, false, err
+	}
+	if tok.Kind() == jsontext.KindNull {
+		return 0, true, nil
+	}
+	if tok.Kind() != jsontext.KindNumber {
+		return 0, false, fmt.Errorf("expected number, got %s", tok.Kind())
+	}
+	v, err := tok.Int()
+	if err != nil {
+		return 0, false, err
+	}
+	return int(v), false, nil
+}
+
+func finishJSONDecode(d *jsontext.Decoder) error {
+	_, err := d.ReadToken()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("unexpected trailing JSON value")
 }
 
 func scanNode(s *jsonScanner, node *Node) error {
