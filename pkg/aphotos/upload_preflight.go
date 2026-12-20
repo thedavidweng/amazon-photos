@@ -133,13 +133,25 @@ func (c *Client) queryUploadConflictNodes(ctx context.Context, name, parentID st
 	return resp.Data, nil
 }
 
-func uploadPreflightHash(req UploadRequest, seeker io.ReadSeeker, seekerStart int64) (string, error) {
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func uploadPreflightHash(ctx context.Context, req UploadRequest, seeker io.ReadSeeker, seekerStart int64) (string, error) {
 	h := md5.New()
 	if seeker != nil {
 		if _, err := seeker.Seek(seekerStart, io.SeekStart); err != nil {
 			return "", err
 		}
-		_, copyErr := pooledCopy(h, seeker)
+		_, copyErr := pooledCopy(h, contextReader{ctx: ctx, r: seeker})
 		_, seekErr := seeker.Seek(seekerStart, io.SeekStart)
 		if copyErr != nil {
 			return "", copyErr
@@ -157,7 +169,7 @@ func uploadPreflightHash(req UploadRequest, seeker io.ReadSeeker, seekerStart in
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	if _, err := pooledCopy(h, f); err != nil {
+	if _, err := pooledCopy(h, contextReader{ctx: ctx, r: f}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -185,8 +197,8 @@ func (c *Client) preflightUploadConflictSkip(
 	if initial.eligible != 1 || initial.firstWithMD5 == nil {
 		return nil
 	}
-	md5Hex, err := uploadPreflightHash(req, seeker, seekerStart)
-	if err != nil {
+	md5Hex, err := uploadPreflightHash(ctx, req, seeker, seekerStart)
+	if err != nil || ctx.Err() != nil {
 		return nil
 	}
 	verifiedNode, skip := decideUploadPreflight(initial, md5Hex)

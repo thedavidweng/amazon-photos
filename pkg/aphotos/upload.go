@@ -82,6 +82,9 @@ func (c *Client) Upload(ctx context.Context, req UploadRequest) (*TransferResult
 			return preflight, nil
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return failedTransferResult("", name, req.LocalPath, 0, "", err), err
+	}
 
 	res, err := c.uploadOnce(ctx, req, name, parentID, seeker, seekerStart, false)
 	if err == nil {

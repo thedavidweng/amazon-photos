@@ -112,6 +112,58 @@ func TestUploadPreflightSkipSeeksHashesAndUploadsZeroBytes(t *testing.T) {
 	}
 }
 
+type cancelingReadSeeker struct {
+	r      *bytes.Reader
+	cancel context.CancelFunc
+	once   atomic.Bool
+}
+
+func (r *cancelingReadSeeker) Read(p []byte) (int, error) {
+	if r.once.CompareAndSwap(false, true) {
+		r.cancel()
+	}
+	return r.r.Read(p)
+}
+
+func (r *cancelingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return r.r.Seek(offset, whence)
+}
+
+func TestUploadPreflightContextCancelDuringHashDoesNotSkip(t *testing.T) {
+	payload := bytes.Repeat([]byte("timeout-sensitive"), 4096)
+	sum := md5.Sum(payload)
+	md5Hex := hex.EncodeToString(sum[:])
+	var postCalls atomic.Int32
+	client := newPreflightTestClient(t, preflightRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			body := fmt.Sprintf(`{"count":1,"data":[{"id":"REMOTE_TIMEOUT","name":"timeout.bin","kind":"FILE","status":"AVAILABLE","contentProperties":{"md5":%q}}]}`, md5Hex)
+			return jsonResponse(req, http.StatusOK, body), nil
+		}
+		postCalls.Add(1)
+		_, _ = io.Copy(io.Discard, req.Body)
+		return jsonResponse(req, http.StatusCreated, `{"id":"UNEXPECTED"}`), nil
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	reader := &cancelingReadSeeker{r: bytes.NewReader(payload), cancel: cancel}
+	res, err := client.Upload(ctx, UploadRequest{
+		Name:           "timeout.bin",
+		ParentNodeID:   "ROOT",
+		Body:           reader,
+		Size:           int64(len(payload)),
+		ConflictPolicy: ConflictSkip,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if res == nil || res.Status == TransferSkipped {
+		t.Fatalf("unexpected skipped result: %+v", res)
+	}
+	if postCalls.Load() != 0 {
+		t.Fatalf("POST calls = %d, want 0", postCalls.Load())
+	}
+}
+
 func TestUploadPreflightAmbiguousCandidatesFallThroughToUpload(t *testing.T) {
 	payload := []byte("ambiguous-content")
 	sum := md5.Sum(payload)
