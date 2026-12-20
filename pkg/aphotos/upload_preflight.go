@@ -111,7 +111,7 @@ func decideUploadConflictVerification(
 	return nil, nil
 }
 
-func (c *Client) queryUploadConflictNodes(ctx context.Context, name, parentID string) ([]Node, error) {
+func (c *Client) queryUploadConflictNodes(ctx context.Context, name, parentID string) ([]Node, bool, error) {
 	params := baseQueryParams()
 	params.Set("limit", "200")
 	params.Set("offset", "0")
@@ -122,15 +122,15 @@ func (c *Client) queryUploadConflictNodes(ctx context.Context, name, parentID st
 	}
 	filterExpr, err := fb.Build()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	params.Set("filters", filterExpr)
 
 	var resp nodesListResponse
 	if err := c.readNodesJSON(ctx, "/nodes", params, &resp); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return resp.Data, nil
+	return resp.Data, *resp.Count <= len(resp.Data), nil
 }
 
 type contextReader struct {
@@ -189,8 +189,8 @@ func (c *Client) preflightUploadConflictSkip(
 	} else if strings.TrimSpace(req.LocalPath) == "" {
 		return nil
 	}
-	nodes, err := c.queryUploadConflictNodes(ctx, name, parentID)
-	if err != nil {
+	nodes, complete, err := c.queryUploadConflictNodes(ctx, name, parentID)
+	if err != nil || !complete {
 		return nil
 	}
 	initial := reduceUploadConflictCandidates(nodes, name, parentID, "", "")
@@ -266,7 +266,7 @@ func (c *Client) findConflictingRemoteNode(
 		}
 	}
 
-	nodes, err := c.queryUploadConflictNodes(ctx, name, parentID)
+	nodes, _, err := c.queryUploadConflictNodes(ctx, name, parentID)
 	if err != nil {
 		return nil, err
 	}

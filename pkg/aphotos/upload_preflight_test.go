@@ -197,6 +197,39 @@ func TestUploadPreflightAmbiguousCandidatesFallThroughToUpload(t *testing.T) {
 	}
 }
 
+func TestUploadPreflightPartialListingFallsThroughToUpload(t *testing.T) {
+	payload := []byte("partial-listing-content")
+	sum := md5.Sum(payload)
+	md5Hex := hex.EncodeToString(sum[:])
+	var postCalls atomic.Int32
+	client := newPreflightTestClient(t, preflightRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			body := fmt.Sprintf(`{"count":2,"data":[{"id":"REMOTE_PARTIAL","name":"partial.bin","kind":"FILE","status":"AVAILABLE","contentProperties":{"md5":%q}}]}`, md5Hex)
+			return jsonResponse(req, http.StatusOK, body), nil
+		}
+		postCalls.Add(1)
+		_, _ = io.Copy(io.Discard, req.Body)
+		return jsonResponse(req, http.StatusCreated, `{"id":"AUTHORITATIVE_PARTIAL_UPLOAD"}`), nil
+	}))
+
+	res, err := client.Upload(context.Background(), UploadRequest{
+		Name:           "partial.bin",
+		ParentNodeID:   "ROOT",
+		Body:           bytes.NewReader(payload),
+		Size:           int64(len(payload)),
+		ConflictPolicy: ConflictSkip,
+	})
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if res.Status != TransferConfirmed || res.Bytes != int64(len(payload)) {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if postCalls.Load() != 1 {
+		t.Fatalf("POST calls = %d, want 1 authoritative upload", postCalls.Load())
+	}
+}
+
 func TestUploadPreflightErrorAndNonSeekableBodyUseAuthoritativeUpload(t *testing.T) {
 	payload := []byte("one-shot-content")
 	sum := md5.Sum(payload)
