@@ -117,9 +117,6 @@ func TestAllNodePagesRejectCountTruncation(t *testing.T) {
 					client := newTestUSClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 						body := tc.first
 						offset := req.URL.Query().Get("offset")
-						if offset != "0" && offset != "2" {
-							t.Fatalf("pagination continued after a page with no new nodes: offset=%s", offset)
-						}
 						if offset != "0" {
 							body = tc.second
 						}

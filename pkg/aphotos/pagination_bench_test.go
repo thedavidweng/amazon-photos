@@ -51,3 +51,29 @@ func BenchmarkPaginateBounded9999(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkPaginateUnbounded50PagesParallel(b *testing.B) {
+	ctx := withPaginationConcurrency(context.Background(), DefaultMetadataConcurrency)
+	fetch := benchFetch(50 * MaxPageLimit)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := paginateUnbounded(ctx, "/search", 0, MaxPageLimit, fetch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPaginateBounded9999Parallel(b *testing.B) {
+	ctx := withPaginationConcurrency(context.Background(), DefaultMetadataConcurrency)
+	fetch := benchFetch(MaxNodeOffsetWindow)
+	b.ReportAllocs()
+	for b.Loop() {
+		page, err := paginateBounded9999(ctx, "/nodes", 0, MaxPageLimit, fetch)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(page.Items) != MaxNodeOffsetWindow {
+			b.Fatalf("got %d items", len(page.Items))
+		}
+	}
+}

@@ -110,6 +110,9 @@ func paginateBounded9999(
 }
 
 // paginateNodes merges deduplicated pages up to maxOffsetWindow (<=0 means unbounded).
+// The first page is fetched serially to establish totalCount/hasMore/aggregations;
+// later pages are fetched concurrently and merged strictly in ascending offset order,
+// so partial results match the sequential stopping point exactly.
 func paginateNodes(
 	ctx context.Context,
 	endpoint string,
@@ -135,63 +138,109 @@ func paginateNodes(
 	}
 
 	initCap := max(len(firstPage.Items), min(firstPage.TotalCount, MaxNodeOffsetWindow))
-	seen := make(map[string]struct{}, len(firstPage.Items))
+	state := newMergeState(len(firstPage.Items))
 	merged := make([]Node, 0, initCap)
-	dupCount := appendUniqueNodes(&merged, firstPage.Items, seen)
+	state.appendUnique(&merged, firstPage.Items)
 
 	totalCount := firstPage.TotalCount
 	currentOffset := startOffset + firstLimit
 	hasMore := firstPage.HasMore
 	var warnings []string
 
-	for hasMore {
-		if bounded && currentOffset >= maxOffsetWindow {
-			break
-		}
-		if totalCount > 0 && currentOffset >= totalCount {
-			break
-		}
-		stepLimit := pageLimit
-		if bounded {
-			stepLimit = min(pageLimit, maxOffsetWindow-currentOffset)
-		}
-		p, pErr := fetchPage(ctx, currentOffset, stepLimit)
-		if pErr != nil {
-			warnings = duplicateWarnings(dupCount)
-			warnings = append(warnings, fmt.Sprintf("pagination interrupted at offset %d: %s", currentOffset, Redact(pErr.Error())))
-			partial := &Page[Node]{
-				Items:        merged,
-				TotalCount:   totalCount,
-				Offset:       startOffset,
-				Limit:        pageLimit,
-				NextOffset:   currentOffset,
-				HasMore:      true,
-				Complete:     false,
-				Warnings:     warnings,
-				Aggregations: firstPage.Aggregations,
-			}
-			return partial, &PartialResultError{
-				Endpoint: endpoint,
-				Message:  fmt.Sprintf("pagination incomplete at offset %d", currentOffset),
-				Warnings: warnings,
-				Cause:    pErr,
-			}
-		}
+	concurrency := paginationConcurrency(ctx)
+	var fetchErr error
+	fetchErrOffset := 0
 
-		if p.TotalCount > totalCount {
-			totalCount = p.TotalCount
+	interrupted := func() (*Page[Node], error) {
+		warnings = duplicateWarnings(state.dupCount)
+		warnings = append(warnings, fmt.Sprintf("pagination interrupted at offset %d: %s", fetchErrOffset, Redact(fetchErr.Error())))
+		partial := &Page[Node]{
+			Items:        merged,
+			TotalCount:   totalCount,
+			Offset:       startOffset,
+			Limit:        pageLimit,
+			NextOffset:   fetchErrOffset,
+			HasMore:      true,
+			Complete:     false,
+			Warnings:     warnings,
+			Aggregations: firstPage.Aggregations,
 		}
-		if len(p.Items) == 0 {
-			break
+		return partial, &PartialResultError{
+			Endpoint: endpoint,
+			Message:  fmt.Sprintf("pagination incomplete at offset %d", fetchErrOffset),
+			Warnings: warnings,
+			Cause:    fetchErr,
 		}
-		pageDuplicates := appendUniqueNodes(&merged, p.Items, seen)
-		dupCount += pageDuplicates
-		if pageDuplicates == len(p.Items) {
-			break
-		}
-		currentOffset += stepLimit
-		hasMore = p.HasMore
 	}
+
+	if concurrency <= 1 {
+		for hasMore {
+			if bounded && currentOffset >= maxOffsetWindow {
+				break
+			}
+			if totalCount > 0 && currentOffset >= totalCount {
+				break
+			}
+			stepLimit := pageLimit
+			if bounded {
+				stepLimit = min(pageLimit, maxOffsetWindow-currentOffset)
+			}
+			p, pErr := fetchPage(ctx, currentOffset, stepLimit)
+			if pErr != nil {
+				fetchErr = pErr
+				fetchErrOffset = currentOffset
+				return interrupted()
+			}
+			if p.TotalCount > totalCount {
+				totalCount = p.TotalCount
+			}
+			if len(p.Items) == 0 {
+				break
+			}
+			dupsBefore := state.dupCount
+			state.appendUnique(&merged, p.Items)
+			if state.dupCount-dupsBefore == len(p.Items) {
+				break
+			}
+			currentOffset += stepLimit
+			hasMore = p.HasMore
+		}
+	} else {
+		terminated := false
+		for hasMore && !terminated {
+			entries := pagePlan(currentOffset, pageLimit, maxOffsetWindow, totalCount, concurrency)
+			if len(entries) == 0 {
+				break
+			}
+			mergePlanGroup(ctx, entries, concurrency, fetchPage, func(entry planEntry, p *Page[Node], pErr error) bool {
+				if pErr != nil {
+					fetchErr = pErr
+					fetchErrOffset = entry.offset
+					return false
+				}
+				if p.TotalCount > totalCount {
+					totalCount = p.TotalCount
+				}
+				if len(p.Items) == 0 {
+					terminated = true
+					return false
+				}
+				dupsBefore := state.dupCount
+				state.appendUnique(&merged, p.Items)
+				if state.dupCount-dupsBefore == len(p.Items) {
+					terminated = true
+					return false
+				}
+				currentOffset = entry.offset + entry.limit
+				hasMore = p.HasMore
+				return p.HasMore
+			})
+			if fetchErr != nil {
+				return interrupted()
+			}
+		}
+	}
+	dupCount := state.dupCount
 
 	warnings = duplicateWarnings(dupCount)
 
@@ -252,22 +301,6 @@ func duplicateWarnings(dupCount int) []string {
 	return nil
 }
 
-func appendUniqueNodes(dst *[]Node, src []Node, seen map[string]struct{}) int {
-	dups := 0
-	for i := range src {
-		id := src[i].ID
-		if id != "" {
-			if _, exists := seen[id]; exists {
-				dups++
-				continue
-			}
-			seen[id] = struct{}{}
-		}
-		*dst = append(*dst, src[i])
-	}
-	return dups
-}
-
 type timeWindow struct {
 	low           time.Time
 	high          time.Time
@@ -305,10 +338,9 @@ func subdivideByTimeWindows(
 		}
 	}
 
-	seen := make(map[string]struct{})
+	state := newMergeState(0)
 	var merged []Node
 	var warnings []string
-	dupCount := 0
 
 	stack := []timeWindow{
 		{low: start, high: end, inclusiveLow: true, inclusiveHigh: true},
@@ -325,7 +357,7 @@ func subdivideByTimeWindows(
 
 		firstPage, err := fetchWithFilter(ctx, winFilter, 0, pageLimit)
 		if err != nil {
-			warnings = duplicateWarnings(dupCount)
+			warnings = duplicateWarnings(state.dupCount)
 			partial := &Page[Node]{
 				Items:      merged,
 				TotalCount: len(merged),
@@ -347,7 +379,7 @@ func subdivideByTimeWindows(
 			span := win.high.Sub(win.low)
 			if span <= time.Second {
 				truncMsg := fmt.Sprintf("single-second time window still exceeds %d nodes (count=%d)", MaxNodeOffsetWindow, firstPage.TotalCount)
-				warnings = duplicateWarnings(dupCount)
+				warnings = duplicateWarnings(state.dupCount)
 				warnings = append(warnings, truncMsg)
 				partial := &Page[Node]{
 					Items:                  merged,
@@ -384,8 +416,8 @@ func subdivideByTimeWindows(
 			return fetchWithFilter(ctx, winFilter, offset, limit)
 		})
 		if err != nil {
-			dupCount += appendUniqueNodes(&merged, winPage.Items, seen)
-			warnings = duplicateWarnings(dupCount)
+			state.appendUnique(&merged, winPage.Items)
+			warnings = duplicateWarnings(state.dupCount)
 			warnings = append(warnings, winPage.Warnings...)
 			partial := &Page[Node]{
 				Items:                  merged,
@@ -400,10 +432,10 @@ func subdivideByTimeWindows(
 			return partial, err
 		}
 
-		dupCount += appendUniqueNodes(&merged, winPage.Items, seen)
+		state.appendUnique(&merged, winPage.Items)
 	}
 
-	warnings = duplicateWarnings(dupCount)
+	warnings = duplicateWarnings(state.dupCount)
 	return &Page[Node]{
 		Items:      merged,
 		TotalCount: len(merged),
