@@ -22,11 +22,13 @@ When a file with the same name already exists in the target folder, `POST /cdpro
 
 Under `ConflictSkip` (`--on-conflict skip`):
 
-1. `Upload` computes the local stream's MD5 digest while uploading.
-2. On `409 Conflict`, `findConflictingRemoteNode` queries `GET /nodes` for non-trashed `FILE` nodes with the matching name in the target parent folder.
-3. **Matching MD5**: If a candidate node has a non-empty `contentProperties.md5` equal to the local MD5, the transfer is marked **`skipped`** (`TransferSkipped`, `ConflictResolved: true`).
-4. **Mismatched MD5**: If a candidate node has a different `contentProperties.md5`, `Upload` returns `*ConflictError` (`TransferFailed`) so the caller knows a different file occupies that name.
-5. **Missing remote MD5**: If a matching remote node or `ConflictingNodeID` hint exists but lacks `contentProperties.md5`, `Upload` returns **`unconfirmed`** (`TransferUnconfirmed`) with `*PartialResultError`. It never marks an unverified filename collision as `skipped`.
+1. For a local path or rewindable `io.ReadSeeker`, `Upload` first queries `GET /nodes` for non-trashed `FILE` nodes with the exact matching name in the target parent folder. One-shot non-seekable readers never use this preflight path.
+2. If exactly one candidate exists and it has a non-empty `contentProperties.md5`, the SDK hashes the local file once (rewinding the seeker afterward). An exact case-insensitive MD5 match is marked **`skipped`** (`TransferSkipped`, `ConflictResolved: true`) with zero uploaded bytes.
+3. A missing remote MD5, mismatched MD5, ambiguous candidates, preflight query/hash error, or non-seekable body is not decided locally. The upload falls through to the authoritative `POST /cdproxy/nodes` path.
+4. On `409 Conflict`, the same candidate-selection logic reruns as a race fallback after the local stream's MD5 was computed during upload.
+5. **Matching MD5**: A verified candidate is marked **`skipped`** (`TransferSkipped`, `ConflictResolved: true`).
+6. **Mismatched MD5**: If a candidate node has a different `contentProperties.md5`, `Upload` returns `*ConflictError` (`TransferFailed`) so the caller knows a different file occupies that name.
+7. **Missing remote MD5**: If a matching remote node or `ConflictingNodeID` hint exists but lacks `contentProperties.md5`, `Upload` returns **`unconfirmed`** (`TransferUnconfirmed`) with `*PartialResultError`. It never marks an unverified filename collision as `skipped`.
 
 Under `ConflictRename` (`--on-conflict rename`), `Upload` rewinds the local file or `io.ReadSeeker` and uploads once under a disambiguated name (`photo (1).jpg`).
 

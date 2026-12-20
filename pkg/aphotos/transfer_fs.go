@@ -290,3 +290,16 @@ func atomicClaimAndMoveFile(tmpPath, destPath string) error {
 	_ = os.Remove(tmpPath)
 	return nil
 }
+
+func detectUploadContentType(explicit, fileName string) string {
+	ct := strings.TrimSpace(explicit)
+	if ct != "" {
+		return ct
+	}
+	if ext := filepath.Ext(fileName); ext != "" {
+		if guessed := mime.TypeByExtension(ext); guessed != "" {
+			return guessed
+		}
+	}
+	return "application/octet-stream"
+}

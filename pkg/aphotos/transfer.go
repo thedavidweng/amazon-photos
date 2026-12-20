@@ -83,6 +83,50 @@ type localFileEntry struct {
 	size int64
 }
 
+func (c *Client) UploadFile(ctx context.Context, localPath string, opts UploadOptions) (*TransferResult, error) {
+	cleaned := strings.TrimSpace(localPath)
+	if cleaned == "" {
+		err := &ConfigError{Field: "local_path", Message: "upload local file path is required"}
+		return &TransferResult{
+			Status:       TransferFailed,
+			Error:        err,
+			ErrorMessage: err.Error(),
+		}, err
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		return &TransferResult{
+			Status:       TransferFailed,
+			LocalPath:    cleaned,
+			Error:        err,
+			ErrorMessage: Redact(err.Error()),
+		}, err
+	}
+	if info.IsDir() {
+		dirErr := &ConfigError{Field: "local_path", Message: fmt.Sprintf("path %q is a directory", cleaned)}
+		return &TransferResult{
+			Status:       TransferFailed,
+			LocalPath:    cleaned,
+			Error:        dirErr,
+			ErrorMessage: dirErr.Error(),
+		}, dirErr
+	}
+	name := strings.TrimSpace(opts.Name)
+	if name == "" {
+		name = filepath.Base(cleaned)
+	}
+	return c.Upload(ctx, UploadRequest{
+		Name:            name,
+		ParentNodeID:    opts.ParentNodeID,
+		AutoResolveRoot: opts.AutoResolveRoot,
+		Size:            info.Size(),
+		ContentType:     opts.ContentType,
+		LocalPath:       cleaned,
+		ConflictPolicy:  opts.ConflictPolicy,
+		Progress:        opts.Progress,
+	})
+}
+
 func (c *Client) UploadBatch(ctx context.Context, paths []string, opts BatchUploadOptions) ([]TransferResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

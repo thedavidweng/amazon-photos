@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -36,50 +34,6 @@ type UploadOptions struct {
 	ContentType     string
 	ConflictPolicy  ConflictPolicy
 	Progress        ProgressFunc
-}
-
-func (c *Client) UploadFile(ctx context.Context, localPath string, opts UploadOptions) (*TransferResult, error) {
-	cleaned := strings.TrimSpace(localPath)
-	if cleaned == "" {
-		err := &ConfigError{Field: "local_path", Message: "upload local file path is required"}
-		return &TransferResult{
-			Status:       TransferFailed,
-			Error:        err,
-			ErrorMessage: err.Error(),
-		}, err
-	}
-	info, err := os.Stat(cleaned)
-	if err != nil {
-		return &TransferResult{
-			Status:       TransferFailed,
-			LocalPath:    cleaned,
-			Error:        err,
-			ErrorMessage: Redact(err.Error()),
-		}, err
-	}
-	if info.IsDir() {
-		dirErr := &ConfigError{Field: "local_path", Message: fmt.Sprintf("path %q is a directory", cleaned)}
-		return &TransferResult{
-			Status:       TransferFailed,
-			LocalPath:    cleaned,
-			Error:        dirErr,
-			ErrorMessage: dirErr.Error(),
-		}, dirErr
-	}
-	name := strings.TrimSpace(opts.Name)
-	if name == "" {
-		name = filepath.Base(cleaned)
-	}
-	return c.Upload(ctx, UploadRequest{
-		Name:            name,
-		ParentNodeID:    opts.ParentNodeID,
-		AutoResolveRoot: opts.AutoResolveRoot,
-		Size:            info.Size(),
-		ContentType:     opts.ContentType,
-		LocalPath:       cleaned,
-		ConflictPolicy:  opts.ConflictPolicy,
-		Progress:        opts.Progress,
-	})
 }
 
 func (c *Client) Upload(ctx context.Context, req UploadRequest) (*TransferResult, error) {
@@ -120,6 +74,12 @@ func (c *Client) Upload(ctx context.Context, req UploadRequest) (*TransferResult
 		if pos, seekErr := rs.Seek(0, io.SeekCurrent); seekErr == nil {
 			seeker = rs
 			seekerStart = pos
+		}
+	}
+
+	if policy == ConflictSkip {
+		if preflight := c.preflightUploadConflictSkip(ctx, req, name, parentID, seeker, seekerStart); preflight != nil {
+			return preflight, nil
 		}
 	}
 
@@ -335,163 +295,4 @@ func (c *Client) uploadOnce(
 		Bytes:     stream.readBytes,
 		MD5:       computedMD5,
 	}, nil
-}
-
-func (c *Client) handleConflictSkip(
-	ctx context.Context,
-	failedRes *TransferResult,
-	conflictErr *ConflictError,
-	name, parentID string,
-) (*TransferResult, error) {
-	verifiedNode, verifyErr := c.findConflictingRemoteNode(ctx, name, parentID, failedRes.MD5, conflictErr)
-	if verifyErr != nil {
-		if _, ok := errors.AsType[*PartialResultError](verifyErr); ok {
-			return &TransferResult{
-				Status:       TransferUnconfirmed,
-				Name:         name,
-				LocalPath:    failedRes.LocalPath,
-				Bytes:        failedRes.Bytes,
-				MD5:          failedRes.MD5,
-				Error:        verifyErr,
-				ErrorMessage: Redact(verifyErr.Error()),
-			}, verifyErr
-		}
-		return failedTransferResult("", name, failedRes.LocalPath, failedRes.Bytes, failedRes.MD5, verifyErr), verifyErr
-	}
-	if verifiedNode == nil {
-		return failedRes, conflictErr
-	}
-	return &TransferResult{
-		Status:           TransferSkipped,
-		NodeID:           verifiedNode.ID,
-		Node:             verifiedNode,
-		Name:             name,
-		LocalPath:        failedRes.LocalPath,
-		Bytes:            failedRes.Bytes,
-		MD5:              failedRes.MD5,
-		ConflictResolved: true,
-	}, nil
-}
-
-func (c *Client) findConflictingRemoteNode(
-	ctx context.Context,
-	name, parentID, md5Hex string,
-	conflictErr *ConflictError,
-) (*Node, error) {
-	if strings.TrimSpace(md5Hex) == "" {
-		return nil, &PartialResultError{
-			Endpoint: "/cdproxy/nodes",
-			Message:  fmt.Sprintf("cannot verify remote conflict for %q without local MD5", name),
-			Cause:    conflictErr,
-		}
-	}
-
-	params := baseQueryParams()
-	params.Set("limit", "200")
-	params.Set("offset", "0")
-
-	fb := NewFilter().Kind(NodeKindFile).NameExact(name)
-	if parentID != "" {
-		fb.ParentID(parentID)
-	}
-	filterExpr, err := fb.Build()
-	if err != nil {
-		return nil, err
-	}
-	params.Set("filters", filterExpr)
-
-	var resp nodesListResponse
-	if err := c.readNodesJSON(ctx, "/nodes", params, &resp); err != nil {
-		return nil, err
-	}
-
-	hintNodeID := ""
-	if conflictErr != nil {
-		hintNodeID = strings.TrimSpace(conflictErr.ConflictingNodeID)
-	}
-
-	var nameMatchNoMD5 *Node
-	var mismatchedNode *Node
-	for i := range resp.Data {
-		n := resp.Data[i]
-		if strings.TrimSpace(n.ID) == "" || n.Status == NodeStatusTrash {
-			continue
-		}
-		remoteMD5 := ""
-		if n.ContentProperties != nil {
-			remoteMD5 = strings.TrimSpace(n.ContentProperties.MD5)
-		}
-		if remoteMD5 != "" {
-			if strings.EqualFold(remoteMD5, md5Hex) {
-				return &n, nil
-			}
-			if mismatchedNode == nil || (hintNodeID != "" && n.ID == hintNodeID) {
-				cp := n
-				mismatchedNode = &cp
-			}
-			continue
-		}
-		if (n.Name == name || (hintNodeID != "" && n.ID == hintNodeID)) && nameMatchNoMD5 == nil {
-			cp := n
-			nameMatchNoMD5 = &cp
-		}
-	}
-
-	if mismatchedNode != nil {
-		return nil, &ConflictError{
-			StatusCode:        http.StatusConflict,
-			Endpoint:          "/cdproxy/nodes",
-			ConflictingNodeID: mismatchedNode.ID,
-			Message:           fmt.Sprintf("remote node %q (%s) exists with different MD5 (%s != %s)", name, mismatchedNode.ID, mismatchedNode.ContentProperties.MD5, md5Hex),
-		}
-	}
-	if nameMatchNoMD5 != nil {
-		return nil, &PartialResultError{
-			Endpoint: "/cdproxy/nodes",
-			Message:  fmt.Sprintf("remote node %q (%s) has no verifiable MD5; cannot confirm identical content", name, nameMatchNoMD5.ID),
-			Cause:    conflictErr,
-		}
-	}
-	if hintNodeID != "" {
-		return nil, &PartialResultError{
-			Endpoint: "/cdproxy/nodes",
-			Message:  fmt.Sprintf("conflicting remote node %q for %q could not be verified by MD5", hintNodeID, name),
-			Cause:    conflictErr,
-		}
-	}
-	return nil, nil
-}
-
-func (c *Client) handleConflictRename(
-	ctx context.Context,
-	req UploadRequest,
-	failedRes *TransferResult,
-	conflictErr *ConflictError,
-	name, parentID string,
-	seeker io.ReadSeeker,
-	seekerStart int64,
-) (*TransferResult, error) {
-	if seeker == nil && strings.TrimSpace(req.LocalPath) == "" {
-		return failedRes, conflictErr
-	}
-	renamed := disambiguateFileName(name, 1)
-	res, err := c.uploadOnce(ctx, req, renamed, parentID, seeker, seekerStart, true)
-	if err != nil {
-		return res, err
-	}
-	res.ConflictResolved = true
-	return res, nil
-}
-
-func detectUploadContentType(explicit, fileName string) string {
-	ct := strings.TrimSpace(explicit)
-	if ct != "" {
-		return ct
-	}
-	if ext := filepath.Ext(fileName); ext != "" {
-		if guessed := mime.TypeByExtension(ext); guessed != "" {
-			return guessed
-		}
-	}
-	return "application/octet-stream"
 }

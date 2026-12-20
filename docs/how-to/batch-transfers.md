@@ -37,7 +37,7 @@ Only items that reach `confirmed` status with a verified remote `nodeId` are add
 When Amazon Photos returns HTTP `409 Conflict`, `--on-conflict` controls how `aphotos` responds:
 
 - `--on-conflict fail` (default): Fails immediately with `CONFLICT` (exit code `3`).
-- `--on-conflict skip`: Queries the target parent for a remote file with the same name and verifies its `contentProperties.md5` against the local stream's MD5. It marks the item `skipped` **only** when the MD5 matches. If the remote node has a different MD5, it returns `CONFLICT`; if the remote node lacks an MD5, it marks the item `unconfirmed` (`PARTIAL_SUCCESS`, exit code `5`).
+- `--on-conflict skip`: Queries the target parent for a remote file with the same name and verifies its `contentProperties.md5` against the local file's MD5. For local paths and rewindable streams, an unambiguous verified match skips before upload with zero bytes sent; otherwise the authoritative upload/`409` path decides. It marks the item `skipped` **only** when the MD5 matches. If the remote node has a different MD5, it returns `CONFLICT`; if the remote node lacks an MD5, it marks the item `unconfirmed` (`PARTIAL_SUCCESS`, exit code `5`).
 - `--on-conflict rename`: Replays the local file once using a disambiguated filename (`IMG_0001 (1).JPG`).
 
 ## Download Multiple Nodes with Integrity Verification
