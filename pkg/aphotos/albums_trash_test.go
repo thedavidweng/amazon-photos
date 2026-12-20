@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -391,6 +392,7 @@ func TestNodeSettings_SetFavoriteAndSetHidden(t *testing.T) {
 			body map[string]any
 		}
 		var reqs []patchReq
+		var reqsMu sync.Mutex
 
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.Method != http.MethodPatch {
@@ -399,7 +401,9 @@ func TestNodeSettings_SetFavoriteAndSetHidden(t *testing.T) {
 			raw, _ := io.ReadAll(req.Body)
 			var body map[string]any
 			_ = json.Unmarshal(raw, &body)
+			reqsMu.Lock()
 			reqs = append(reqs, patchReq{path: req.URL.Path, body: body})
+			reqsMu.Unlock()
 
 			nodeID := req.URL.Path[len("/drive/v1/nodes/"):]
 			return jsonResponse(req, http.StatusOK, `{
@@ -417,6 +421,7 @@ func TestNodeSettings_SetFavoriteAndSetHidden(t *testing.T) {
 		if len(reqs) != 2 {
 			t.Fatalf("expected 2 PATCH requests, got %d", len(reqs))
 		}
+		sort.Slice(reqs, func(i, j int) bool { return reqs[i].path < reqs[j].path })
 		if reqs[0].path != "/drive/v1/nodes/node-fav-1" || reqs[1].path != "/drive/v1/nodes/node-fav-2" {
 			t.Fatalf("unexpected paths: %+v", reqs)
 		}
@@ -444,12 +449,15 @@ func TestNodeSettings_SetFavoriteAndSetHidden(t *testing.T) {
 			body map[string]any
 		}
 		var reqs []patchReq
+		var reqsMu sync.Mutex
 
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			raw, _ := io.ReadAll(req.Body)
 			var body map[string]any
 			_ = json.Unmarshal(raw, &body)
+			reqsMu.Lock()
 			reqs = append(reqs, patchReq{path: req.URL.Path, body: body})
+			reqsMu.Unlock()
 
 			nodeID := req.URL.Path[len("/drive/v1/nodes/"):]
 			return jsonResponse(req, http.StatusOK, `{
@@ -467,6 +475,7 @@ func TestNodeSettings_SetFavoriteAndSetHidden(t *testing.T) {
 		if len(reqs) != 3 {
 			t.Fatalf("expected 3 PATCH requests, got %d", len(reqs))
 		}
+		sort.Slice(reqs, func(i, j int) bool { return reqs[i].path < reqs[j].path })
 		wantPaths := []string{
 			"/drive/v1/nodes/hide-1",
 			"/drive/v1/nodes/hide-2",
@@ -661,9 +670,12 @@ func TestTrash_BatchMoveAndRestore(t *testing.T) {
 	t.Run("MoveToTrash splits 120 IDs into 50, 50, 20 batches with op=add", func(t *testing.T) {
 		var batches [][]string
 		var payloads []map[string]any
+		var mu sync.Mutex
 
 		patched := false
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			defer mu.Unlock()
 			if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/drive/v1/nodes/") {
 				status := "AVAILABLE"
 				if patched {
@@ -800,10 +812,8 @@ func TestAlbumsSettingsTrash_ValidationAndPartialFailures(t *testing.T) {
 	}
 
 	t.Run("SetFavorite returns completed nodes when a subsequent node fails", func(t *testing.T) {
-		var call int
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			call++
-			if call == 1 {
+			if strings.HasSuffix(req.URL.Path, "/n-1") {
 				return jsonResponse(req, http.StatusOK, `{"id": "n-1", "settings": {"favorite": true}}`), nil
 			}
 			return jsonResponse(req, http.StatusNotFound, `{"message": "node not found"}`), nil

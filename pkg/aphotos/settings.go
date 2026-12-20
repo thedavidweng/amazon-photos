@@ -22,7 +22,7 @@ func (c *Client) SetHidden(ctx context.Context, nodeIDs []string, hidden bool) (
 }
 
 func (c *Client) patchNodesSettings(ctx context.Context, nodeIDs []string, settingsMap map[string]bool, fallback *NodeSettings) ([]Node, error) {
-	cleaned, err := sanitizeNodeIDs(nodeIDs)
+	plan, err := planNodeIDs(nodeIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -33,21 +33,37 @@ func (c *Client) patchNodesSettings(ctx context.Context, nodeIDs []string, setti
 		ContentType:     "JSON",
 	}
 
-	updated := make([]Node, 0, len(cleaned))
-	for _, id := range cleaned {
-		path := fmt.Sprintf("/nodes/%s", url.PathEscape(id))
+	results := executeIndexedNodeOps(ctx, cap(c.metaSem), plan, func(ctx context.Context, item indexedNodeID) (Node, error) {
+		path := fmt.Sprintf("/nodes/%s", url.PathEscape(item.id))
 		var node Node
 		if err := c.doMutateJSON(ctx, http.MethodPatch, path, payload, &node); err != nil {
-			return updated, err
+			return Node{}, err
 		}
 		if node.ID == "" {
-			node.ID = id
+			node.ID = item.id
 		}
 		if node.Settings == nil && fallback != nil {
 			cp := *fallback
 			node.Settings = &cp
 		}
-		updated = append(updated, node)
+		return node, nil
+	})
+
+	updated := make([]Node, 0, len(results))
+	for _, result := range results {
+		if result.err == nil {
+			updated = append(updated, result.value)
+		}
+	}
+	if err := lowestIndexedNodeFailure(results); err != nil {
+		if len(updated) > 0 {
+			return updated, &PartialResultError{
+				Endpoint: "/nodes",
+				Message:  fmt.Sprintf("updated settings for %d of %d nodes", len(updated), len(results)),
+				Cause:    err,
+			}
+		}
+		return nil, err
 	}
 	return updated, nil
 }

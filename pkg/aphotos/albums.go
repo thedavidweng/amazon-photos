@@ -199,10 +199,11 @@ func (c *Client) patchAlbumMembers(ctx context.Context, albumID, op string, node
 			Message: "album ID is required",
 		}
 	}
-	cleaned, err := sanitizeNodeIDs(nodeIDs)
+	plan, err := planNodeIDs(nodeIDs)
 	if err != nil {
 		return err
 	}
+	cleaned := nodeIDsFromPlan(plan)
 
 	path := fmt.Sprintf("/nodes/%s/children", url.PathEscape(trimmedAlbumID))
 	payload := albumChildrenPatchPayload{
@@ -287,25 +288,4 @@ func (c *Client) RenameNode(ctx context.Context, nodeID, newName string) (*Node,
 		updated.Name = trimmedName
 	}
 	return &updated, nil
-}
-
-func sanitizeNodeIDs(nodeIDs []string) ([]string, error) {
-	if len(nodeIDs) == 0 {
-		return nil, &ConfigError{
-			Field:   "node_ids",
-			Message: "at least one node ID is required",
-		}
-	}
-	cleaned := make([]string, 0, len(nodeIDs))
-	for _, raw := range nodeIDs {
-		id := strings.TrimSpace(raw)
-		if id == "" {
-			return nil, &ConfigError{
-				Field:   "node_ids",
-				Message: "node ID cannot be empty",
-			}
-		}
-		cleaned = append(cleaned, id)
-	}
-	return cleaned, nil
 }

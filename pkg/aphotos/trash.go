@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	MaxTrashBatchSize  = 50
 	defaultTrashFilter = "kind:(FILE* OR FOLDER*) AND status:(TRASH*)"
 	defaultTrashSort   = "['modifiedDate DESC']"
 )
@@ -86,31 +85,53 @@ func (c *Client) ListAllTrash(ctx context.Context) ([]Node, error) {
 }
 
 func (c *Client) MoveToTrash(ctx context.Context, nodeIDs []string) error {
-	cleaned, err := sanitizeNodeIDs(nodeIDs)
+	plan, err := planNodeIDs(nodeIDs)
 	if err != nil {
 		return err
 	}
+	cleaned := nodeIDsFromPlan(plan)
 
 	// PATCH /trash accepts VISUAL_COLLECTION nodes with 2xx but never trashes
 	// them, so kinds are validated up front and the post-state is read back.
-	for _, id := range cleaned {
-		node, err := c.GetNode(ctx, id)
+	validation := executeIndexedNodeOps(ctx, cap(c.metaSem), plan, func(ctx context.Context, item indexedNodeID) (*Node, error) {
+		node, err := c.GetNode(ctx, item.id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if node.Kind != NodeKindFile && node.Kind != NodeKindFolder {
-			return &UnsupportedNodeKindError{
-				NodeID:    id,
+			return nil, &UnsupportedNodeKindError{
+				NodeID:    item.id,
 				Kind:      node.Kind,
 				Operation: "trash add",
-				Message:   fmt.Sprintf("node %s has kind %q, which cannot be moved to trash; use 'aphotos albums delete' for albums", id, string(node.Kind)),
+				Message:   fmt.Sprintf("node %s has kind %q, which cannot be moved to trash; use 'aphotos albums delete' for albums", item.id, string(node.Kind)),
 			}
 		}
+		return node, nil
+	})
+	if err := lowestIndexedNodeFailure(validation); err != nil {
+		return err
 	}
 
-	for start := 0; start < len(cleaned); start += MaxTrashBatchSize {
-		end := min(start+MaxTrashBatchSize, len(cleaned))
-		batch := cleaned[start:end]
+	verifyCtx, stopVerification := context.WithCancel(ctx)
+	defer stopVerification()
+	// Keep one metadata slot open for the next serial trash batch while verification runs.
+	initialVerificationWorkers := max(cap(c.metaSem)-1, 0)
+	verificationStream := newIndexedNodeOpStream(verifyCtx, initialVerificationWorkers, len(plan), func(ctx context.Context, item indexedNodeID) (*Node, error) {
+		node, err := c.GetNode(ctx, item.id)
+		if err != nil {
+			return nil, err
+		}
+		if node.Status != NodeStatusTrash {
+			return nil, &RemoteProtocolError{
+				Endpoint: "/trash",
+				Message:  fmt.Sprintf("node %s still has status %q after move to trash", item.id, string(node.Status)),
+			}
+		}
+		return node, nil
+	})
+
+	offset := 0
+	for _, batch := range chunkNodeIDs(cleaned, MaxTrashBatchSize) {
 		payload := moveToTrashPayload{
 			Recurse:            "true",
 			Op:                 "add",
@@ -121,34 +142,28 @@ func (c *Client) MoveToTrash(ctx context.Context, nodeIDs []string) error {
 			ContentType:        "JSON",
 		}
 		if err := c.doMutateJSON(ctx, http.MethodPatch, "/trash", payload, nil); err != nil {
+			stopVerification()
+			verificationStream.finish()
 			return err
 		}
+		for i := offset; i < offset+len(batch); i++ {
+			verificationStream.enqueue(plan[i])
+		}
+		offset += len(batch)
 	}
 
-	for _, id := range cleaned {
-		node, err := c.GetNode(ctx, id)
-		if err != nil {
-			return err
-		}
-		if node.Status != NodeStatusTrash {
-			return &RemoteProtocolError{
-				Endpoint: "/trash",
-				Message:  fmt.Sprintf("node %s still has status %q after move to trash", id, string(node.Status)),
-			}
-		}
-	}
-	return nil
+	verificationStream.startWorkers(verifyCtx, cap(c.metaSem)-initialVerificationWorkers)
+	return lowestIndexedNodeFailure(verificationStream.finish())
 }
 
 func (c *Client) RestoreFromTrash(ctx context.Context, nodeIDs []string) error {
-	cleaned, err := sanitizeNodeIDs(nodeIDs)
+	plan, err := planNodeIDs(nodeIDs)
 	if err != nil {
 		return err
 	}
+	cleaned := nodeIDsFromPlan(plan)
 
-	for start := 0; start < len(cleaned); start += MaxTrashBatchSize {
-		end := min(start+MaxTrashBatchSize, len(cleaned))
-		batch := cleaned[start:end]
+	for _, batch := range chunkNodeIDs(cleaned, MaxTrashBatchSize) {
 		payload := restoreFromTrashPayload{
 			Recurse:            "true",
 			Op:                 "remove",
