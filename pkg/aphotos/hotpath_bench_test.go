@@ -62,7 +62,7 @@ func BenchmarkRedactWithSecrets(b *testing.B) {
 
 func BenchmarkUnmarshalNodesPage200(b *testing.B) {
 	var check nodesListResponse
-	if err := json.Unmarshal(benchmarkNodesPageJSON, &check); err != nil {
+	if err := decodeNodesListResponse(benchmarkNodesPageJSON, &check); err != nil {
 		b.Fatal(err)
 	}
 	if len(check.Data) != 200 {
@@ -72,7 +72,7 @@ func BenchmarkUnmarshalNodesPage200(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		var resp nodesListResponse
-		_ = json.Unmarshal(benchmarkNodesPageJSON, &resp)
+		_ = decodeNodesListResponse(benchmarkNodesPageJSON, &resp)
 		benchmarkNodeSink = resp
 	}
 }

@@ -120,6 +120,94 @@ func (u *Usage) UnmarshalJSON(data []byte) error {
 }
 
 func (c *Client) GetRoot(ctx context.Context) (*Node, error) {
+	c.rootFlightMu.Lock()
+	if flight := c.rootFlight; flight != nil {
+		flight.waiters++
+		c.rootFlightMu.Unlock()
+		select {
+		case <-flight.done:
+			return cloneNode(flight.root), flight.err
+		case <-ctx.Done():
+			c.rootFlightMu.Lock()
+			flight.waiters--
+			if flight.leaderGone && flight.waiters == 0 && flight.cancel != nil {
+				flight.cancel()
+			}
+			c.rootFlightMu.Unlock()
+			return nil, ctx.Err()
+		}
+	}
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	flight := &rootNodeFlight{done: make(chan struct{}), cancel: cancel}
+	c.rootFlight = flight
+	c.rootFlightMu.Unlock()
+
+	go func() {
+		root, err := c.fetchRoot(flightCtx)
+		c.rootFlightMu.Lock()
+		flight.root, flight.err = root, err
+		if c.rootFlight == flight {
+			c.rootFlight = nil
+		}
+		close(flight.done)
+		c.rootFlightMu.Unlock()
+		cancel()
+	}()
+
+	select {
+	case <-flight.done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return cloneNode(flight.root), flight.err
+	case <-ctx.Done():
+		c.rootFlightMu.Lock()
+		flight.leaderGone = true
+		if flight.waiters == 0 && flight.cancel != nil {
+			flight.cancel()
+		}
+		c.rootFlightMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func cloneNode(node *Node) *Node {
+	if node == nil {
+		return nil
+	}
+	cp := *node
+	if node.Parents != nil {
+		cp.Parents = append([]string(nil), node.Parents...)
+	}
+	if node.ParentMap != nil {
+		cp.ParentMap = make(map[string][]string, len(node.ParentMap))
+		for k, v := range node.ParentMap {
+			cp.ParentMap[k] = append([]string(nil), v...)
+		}
+	}
+	if node.ContentProperties != nil {
+		props := *node.ContentProperties
+		if node.ContentProperties.Image != nil {
+			img := *node.ContentProperties.Image
+			props.Image = &img
+		}
+		if node.ContentProperties.Video != nil {
+			vid := *node.ContentProperties.Video
+			props.Video = &vid
+		}
+		cp.ContentProperties = &props
+	}
+	if node.Settings != nil {
+		settings := *node.Settings
+		cp.Settings = &settings
+	}
+	if node.Raw != nil {
+		cp.Raw = append(json.RawMessage(nil), node.Raw...)
+	}
+	return &cp
+}
+
+func (c *Client) fetchRoot(ctx context.Context) (*Node, error) {
 	params := baseQueryParams()
 	params.Set("filters", "isRoot:true")
 
