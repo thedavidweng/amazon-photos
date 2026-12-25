@@ -1,6 +1,7 @@
 package aphotos
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
@@ -57,9 +58,12 @@ type Client struct {
 }
 
 type rootNodeFlight struct {
-	done chan struct{}
-	root *Node
-	err  error
+	done       chan struct{}
+	root       *Node
+	err        error
+	cancel     context.CancelFunc
+	waiters    int
+	leaderGone bool
 }
 
 func NewClient(opts Options) (*Client, error) {

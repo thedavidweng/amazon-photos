@@ -9,6 +9,7 @@ import (
 	"io"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -55,7 +56,7 @@ func decodeNodesListResponseMode(data []byte, resp *nodesListResponse, hybrid bo
 		if keyToken.Kind() != jsontext.KindString {
 			return fmt.Errorf("expected object name, got %s", keyToken.Kind())
 		}
-		switch keyToken.String() {
+		switch strings.ToLower(keyToken.String()) {
 		case "count":
 			v, isNull, err := readOptionalInt(d)
 			if err != nil {
@@ -206,6 +207,13 @@ func (s *jsonScanner) nextObjectKey() (key []byte, ok bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
+	if bytes.ContainsRune(key, '\\') {
+		decoded, decErr := decodeJSONString(key)
+		if decErr != nil {
+			return nil, false, decErr
+		}
+		key = []byte(decoded)
+	}
 	s.skipWhitespace()
 	if s.pos >= len(s.data) || s.data[s.pos] != ':' {
 		return nil, false, fmt.Errorf("expected ':' at offset %d", s.pos)
@@ -276,7 +284,11 @@ func (s *jsonScanner) readTimestamp() (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	return parseOptionalUTCTime(string(raw)), nil
+	decoded, err := decodeJSONString(raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return parseOptionalUTCTime(decoded), nil
 }
 
 func decodeJSONString(raw []byte) (string, error) {
@@ -429,7 +441,7 @@ func (s *jsonScanner) readNodeArray() ([]Node, error) {
 				decoded := make([]Node, len(job.values))
 				var decodeErr error
 				for i, value := range job.values {
-					decoded[i], decodeErr = decodeNodeValue(value, false, intern)
+					decoded[i], decodeErr = decodeNodeValue(value, true, intern)
 					if decodeErr != nil {
 						break
 					}
@@ -547,7 +559,7 @@ func readNodeArrayTokens(d *jsontext.Decoder, data []byte) ([]Node, error) {
 				decoded := make([]Node, len(job.values))
 				var decodeErr error
 				for i, value := range job.values {
-					decoded[i], decodeErr = decodeNodeValue(value, false, intern)
+					decoded[i], decodeErr = decodeNodeValue(value, true, intern)
 					if decodeErr != nil {
 						break
 					}
@@ -779,7 +791,7 @@ func scanNode(s *jsonScanner, node *Node) error {
 		if !ok {
 			break
 		}
-		switch string(key) {
+		switch strings.ToLower(string(key)) {
 		case "id":
 			id, err = s.readString()
 		case "name":
@@ -792,19 +804,19 @@ func scanNode(s *jsonScanner, node *Node) error {
 			var v string
 			v, err = s.readInternedString()
 			node.Status = NodeStatus(v)
-		case "ownerId":
+		case "ownerid":
 			node.OwnerID, err = s.readInternedString()
-		case "isRoot":
+		case "isroot":
 			node.IsRoot, err = s.readBool()
 		case "parents":
 			node.Parents, err = s.readStringArray()
-		case "parentMap":
+		case "parentmap":
 			node.ParentMap, err = s.readStringArrayMap()
-		case "createdDate":
+		case "createddate":
 			node.CreatedDate, err = s.readTimestamp()
-		case "modifiedDate":
+		case "modifieddate":
 			node.ModifiedDate, err = s.readTimestamp()
-		case "contentProperties":
+		case "contentproperties":
 			node.ContentProperties, err = scanContentProperties(s)
 		case "settings":
 			node.Settings, err = scanNodeSettings(s)
@@ -840,18 +852,18 @@ func scanContentProperties(s *jsonScanner) (*ContentProperties, error) {
 		if !ok {
 			break
 		}
-		switch string(key) {
+		switch strings.ToLower(string(key)) {
 		case "version":
 			cp.Version, err = s.readInt()
 		case "size":
 			cp.Size, err = s.readFlexInt64()
 		case "md5":
 			cp.MD5, err = s.readInternedString()
-		case "contentType":
+		case "contenttype":
 			cp.ContentType, err = s.readInternedString()
 		case "extension":
 			cp.Extension, err = s.readInternedString()
-		case "contentDate":
+		case "contentdate":
 			cp.ContentDate, err = s.readTimestamp()
 		case "image":
 			cp.Image, err = scanImageProperties(s)
@@ -883,7 +895,7 @@ func scanImageProperties(s *jsonScanner) (*ImageProperties, error) {
 		if !ok {
 			break
 		}
-		switch string(key) {
+		switch strings.ToLower(string(key)) {
 		case "width":
 			ip.Width, err = s.readInt()
 		case "height":
@@ -894,17 +906,17 @@ func scanImageProperties(s *jsonScanner) (*ImageProperties, error) {
 			ip.Model, err = s.readInternedString()
 		case "iso":
 			ip.ISO, err = s.readInt()
-		case "apertureValue":
+		case "aperturevalue":
 			ip.ApertureValue, err = s.readInternedString()
-		case "focalLength":
+		case "focallength":
 			ip.FocalLength, err = s.readInternedString()
-		case "exposureTime":
+		case "exposuretime":
 			ip.ExposureTime, err = s.readInternedString()
-		case "dateTime":
+		case "datetime":
 			ip.DateTime, err = s.readTimestamp()
-		case "dateTimeOriginal":
+		case "datetimeoriginal":
 			ip.DateTimeOriginal, err = s.readTimestamp()
-		case "dateTimeDigitized":
+		case "datetimedigitized":
 			ip.DateTimeDigitized, err = s.readTimestamp()
 		case "location":
 			ip.Location, err = s.readInternedString()
@@ -934,18 +946,18 @@ func scanVideoProperties(s *jsonScanner) (*VideoProperties, error) {
 		if !ok {
 			break
 		}
-		switch string(key) {
+		switch strings.ToLower(string(key)) {
 		case "width":
 			vp.Width, err = s.readInt()
 		case "height":
 			vp.Height, err = s.readInt()
 		case "duration":
 			vp.Duration, err = s.readFloat()
-		case "videoCodec":
+		case "videocodec":
 			vp.VideoCodec, err = s.readInternedString()
-		case "audioCodec":
+		case "audiocodec":
 			vp.AudioCodec, err = s.readInternedString()
-		case "frameRate":
+		case "framerate":
 			vp.FrameRate, err = s.readFloat()
 		case "bitrate":
 			vp.Bitrate, err = s.readFlexInt64()
@@ -975,7 +987,7 @@ func scanNodeSettings(s *jsonScanner) (*NodeSettings, error) {
 		if !ok {
 			break
 		}
-		switch string(key) {
+		switch strings.ToLower(string(key)) {
 		case "favorite":
 			settings.Favorite, err = s.readBool()
 		case "hidden":
@@ -1006,7 +1018,7 @@ func scanInfoNodeID(s *jsonScanner) (string, error) {
 		if !ok {
 			break
 		}
-		if string(key) == "nodeId" {
+		if strings.EqualFold(string(key), "nodeId") {
 			id, err = s.readString()
 		} else {
 			err = s.skipValue()
