@@ -28,7 +28,7 @@ jobs:
         with:
           install_args: go gofumpt golangci-lint
       - name: Run quality gates
-        run: mise run check
+        run: mise run gate
       - name: Verify clean working tree
         run: git diff --exit-code
       - name: Build and smoke test aphotos
@@ -84,7 +84,7 @@ jobs:
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --snapshot --clean --skip=sign --parallelism 2
+          args: release --snapshot --clean --skip=sign --parallelism 4
       - name: Verify snapshot artifacts, SBOMs, Homebrew cask, and SHA-256
         run: |
           set -euo pipefail
@@ -99,6 +99,19 @@ jobs:
             test -s "${archive}.sbom.json"
             listing=$(tar -tzf "$archive")
             grep -qx "aphotos" <<<"$listing"
+            set -- dist/amazon-photos_"${os_arch}"_*/aphotos
+            test "$#" -eq 1
+            test -s "$1"
+            case "$os_arch" in
+              darwin_amd64) format='^Mach-O 64-bit x86_64 executable' ;;
+              darwin_arm64) format='^Mach-O 64-bit arm64 executable' ;;
+              linux_amd64) format='^ELF 64-bit .*x86-64' ;;
+              linux_arm64) format='^ELF 64-bit .*aarch64' ;;
+            esac
+            LC_ALL=C file -b "$1" | grep -E "$format"
+            tar -xOzf "$archive" aphotos | cmp - "$1"
+            mode=$(tar -tvzf "$archive" aphotos | awk '{print $1}')
+            test "$mode" = '-rwxr-xr-x'
           done
           for win_arch in windows_amd64 windows_arm64; do
             zipfile=$(ls dist/aphotos_*_${win_arch}.zip)
@@ -106,6 +119,17 @@ jobs:
             test -s "${zipfile}.sbom.json"
             listing=$(unzip -l "$zipfile")
             grep -q "aphotos.exe" <<<"$listing"
+            set -- dist/amazon-photos_"${win_arch}"_*/aphotos.exe
+            test "$#" -eq 1
+            test -s "$1"
+            case "$win_arch" in
+              windows_amd64) format='^PE32\+.*x86-64' ;;
+              windows_arm64) format='^PE32\+.*(ARM64|Aarch64)' ;;
+            esac
+            LC_ALL=C file -b "$1" | grep -E "$format"
+            unzip -p "$zipfile" aphotos.exe | cmp - "$1"
+            mode=$(zipinfo -l "$zipfile" aphotos.exe | awk '$NF == "aphotos.exe" {print $1}')
+            test "$mode" = '-rwxr-xr-x'
           done
           for pkg_ext in deb rpm apk; do
             test -s "$(ls dist/aphotos_*_linux_amd64.${pkg_ext})"
