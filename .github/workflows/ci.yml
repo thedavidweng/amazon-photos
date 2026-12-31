@@ -36,7 +36,7 @@ jobs:
         uses: thedavidweng/.github/changes@205dc855d06e1dde491eb50989986c2417e95ca9 # v1.3.0
         with:
           full-paths: '(^|/)go\.(mod|sum)$|_(windows|darwin|unix|other)(_test)?\.go$|^(mise\.toml|Makefile|\.goreleaser\.ya?ml)$|^(packaging|build|scripts)/'
-          code-paths: '^docs/reference/'
+          code-paths: '^docs/reference/|^\.github/workflows/'
 
   check:
     needs: changes
